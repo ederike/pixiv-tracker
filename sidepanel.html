@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pixiv 跟踪</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Pixiv 跟踪</h1>
+        <p id="subtitle">和 Powerful Pixiv Downloader 一起使用</p>
+      </div>
+      <div class="header-actions">
+        <button id="helpOpen" type="button">说明</button>
+        <button id="settingsToggle" type="button" title="设置">设置</button>
+      </div>
+    </header>
+
+    <section class="root-bar">
+      <div>
+        <strong id="rootLabel">还没有选择下载目录</strong>
+        <span id="rootHint">记录文件写在每个作者文件夹里，换电脑复制文件夹即可</span>
+      </div>
+      <button id="pickRoot" type="button">选择目录</button>
+    </section>
+
+    <section class="actions">
+      <button id="updateBtn" class="primary" type="button">更新跟踪</button>
+      <button id="restoreOneBtn" type="button" title="只把选中的一个作者文件夹加回名单">单文件夹恢复</button>
+      <button id="rescanBtn" type="button">从文件夹恢复</button>
+      <button id="matchBtn" type="button">匹配未填 ID</button>
+    </section>
+
+    <section id="settings" class="settings hidden">
+      <label>没有记录文件的新作者，首次只取最新
+        <input id="firstSyncLimit" type="number" min="0" max="500" value="15" />
+        个
+      </label>
+      <button id="helpOpenSettings" type="button">说明</button>
+      <p class="hint">更新时会自动改好 PPD 的「每个作者一个文件夹」。点「说明」只看插件改不了的那几步。</p>
+    </section>
+
+    <div id="rematchModal" class="modal hidden">
+      <form id="rematchForm" class="modal-card">
+        <h2 id="rematchTitle">更新匹配</h2>
+        <p class="hint">粘贴正确作者的 Pixiv 主页链接。文件夹名称不会改变。</p>
+        <input id="rematchInput" type="text" placeholder="https://www.pixiv.net/users/123456" />
+        <div class="row">
+          <button id="rematchCancel" type="button">取消</button>
+          <button type="submit">确定</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="helpModal" class="modal hidden">
+      <div class="modal-card">
+        <h2>使用说明</h2>
+        <textarea id="helpText" readonly></textarea>
+        <button id="helpClose" type="button">知道了</button>
+      </div>
+    </div>
+
+    <form id="addForm" class="add-form">
+      <input id="addInput" type="text" placeholder="作者主页、用户 ID，或用户名" autocomplete="off" />
+      <button type="submit">添加</button>
+    </form>
+
+    <input id="filterInput" type="search" placeholder="筛选跟踪名单" />
+    <div class="select-actions">
+      <button id="selectAll" type="button">全选</button>
+      <button id="selectIllusts" type="button">全选图片</button>
+      <button id="selectNovels" type="button">全选小说</button>
+    </div>
+    <div id="list" class="list"></div>
+    <pre id="log" class="log"></pre>
+
+    <script src="lib/constants.js"></script>
+    <script src="lib/ids.js"></script>
+    <script src="lib/records.js"></script>
+    <script src="lib/storage.js"></script>
+    <script src="lib/fs.js"></script>
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

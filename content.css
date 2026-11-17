@@ -1,0 +1,47 @@
+#pixiv-tracker-follow-btn {
+  position: fixed;
+  right: 18px;
+  bottom: 88px;
+  z-index: 2147483000;
+  border: 0;
+  border-radius: 999px;
+  padding: 10px 14px;
+  background: #0096fa;
+  color: #fff;
+  font: 600 13px/1.2 system-ui, sans-serif;
+  box-shadow: 0 8px 24px rgba(0, 150, 250, 0.35);
+  cursor: pointer;
+}
+
+#pixiv-tracker-follow-btn:disabled {
+  background: #3a4658;
+  box-shadow: none;
+  cursor: default;
+}
+
+a.pixiv-tracker-work {
+  position: relative;
+}
+
+.pixiv-tracker-from-here {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 5;
+  opacity: 0;
+  pointer-events: none;
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: rgba(0, 150, 250, 0.94);
+  color: #fff;
+  font: 600 12px/1.2 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+a.pixiv-tracker-work:hover > .pixiv-tracker-from-here,
+.pixiv-tracker-from-here:focus {
+  opacity: 1;
+  pointer-events: auto;
+}
