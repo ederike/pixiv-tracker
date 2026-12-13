@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pixiv 跟踪",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "在 Pixiv 标记作者和作品，按作者、日期、作品和单张图片跟踪，内置原图与小说下载。",
   "icons": {
     "16": "icons/icon16.png",

@@ -72,8 +72,7 @@ test("file replaced after download cannot be deleted, even at equal length", asy
   await put(dir, name, "other");
   const rec = PT.normalizeRecord({ userId: "123", illusts: { ids: ["79"], details: { 79: { files: { 0: receipt } } } } });
   let saved;
-  PT.openLibrary = async () => ({ root });
-  PT.saveArtist = async (value) => { saved = structuredClone(value); };
+  PT.saveArtist = async (value) => { saved = structuredClone(value); return { root }; };
   await assert.rejects(PT.cancelWorks(rec, [{ kind: "illusts", id: "79" }]), /无法核实/);
   assert.deepEqual(saved.illusts.scope.exclude, ["79"]);
   assert.ok(saved.illusts.details[79].files[0]);

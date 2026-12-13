@@ -14,6 +14,14 @@
       <button id="helpOpen" class="quiet">说明</button>
     </header>
     <main>
+      <section id="folderAccess" hidden>
+        <strong id="folderStatus" role="status"></strong>
+        <p class="hint" id="folderMessage"></p>
+        <div class="toolbar">
+          <button type="button" class="primary" id="connectFolder">连接文件夹</button>
+          <button type="button" id="pickOriginal">选择原文件夹</button>
+        </div>
+      </section>
       <section class="overview" aria-label="订阅总览">
         <div id="stats"></div>
         <div id="imageStats" class="hint" aria-label="图片统计"></div>
@@ -33,7 +41,7 @@
         <div class="toolbar">
           <button id="chooseLibrary">选择作品库</button>
           <button id="locateLibrary">定位目录</button>
-          <button id="reloadLibrary" hidden>重新授权</button>
+          <button id="reloadLibrary" hidden>连接文件夹</button>
         </div>
         <p class="hint">迁移与恢复</p>
         <div class="toolbar">
@@ -79,6 +87,7 @@
     <script src="lib/records.js"></script>
     <script src="lib/storage.js"></script>
     <script src="lib/library.js"></script>
+    <script src="lib/downloads.js"></script>
     <script src="lib/fs.js"></script>
     <script src="lib/matching.js"></script>
     <script src="lib/panel-helpers.js"></script>

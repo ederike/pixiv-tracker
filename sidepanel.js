@@ -138,11 +138,17 @@ function imageText({ selected, saved, pending, cleanup, unknown }) {
 }
 
 function render() {
+  const pending = !!state.location?.pending;
+  const connect = state.disconnected || pending;
+  $("folderAccess").hidden = !state.location || !connect;
+  $("folderStatus").textContent = pending ? "选择已保存在本机" : "暂时无法访问文件夹";
+  $("folderMessage").textContent = `点「连接文件夹」，在 Chrome 中允许读写「${state.location?.name}」。` +
+    (pending ? "连接后同步选择并删除仍被取消的文件。重新添加的图片在一键更新时下载。" : "如果没有弹窗，请点「选择原文件夹」。");
   $("rootLabel").textContent = libraryLabel();
   $("rootHint").textContent = libraryHint();
   $("chooseLibrary").textContent = state.location ? "更换作品库" : "选择作品库";
   $("reloadLibrary").hidden = !state.location;
-  $("reloadLibrary").textContent = state.disconnected ? "重新授权" : "重新载入";
+  $("reloadLibrary").textContent = connect ? "连接文件夹" : "重新载入";
   const artists = Object.values(state.records);
   const buckets = artists.flatMap((a) => [a.illusts, a.novels]);
   const count = (fn) => buckets.reduce((sum, bucket) => sum + fn(bucket), 0);
@@ -213,6 +219,7 @@ async function run(task) {
     await PT.checkBackground();
     await task();
   } catch (error) {
+    if (error.name === "NotAllowedError" || error.name === "SecurityError") state.disconnected = true;
     if (error.name !== "AbortError") log(error.message, true);
   } finally {
     state.busy = false;
@@ -279,6 +286,7 @@ async function workManager(rec) {
   if (!selection) return;
   const { id, kind, choice } = selection;
   const result = await PT.request("work", { uid: rec.userId, id, kind, choice, revision: rec.revision });
+  if (result?.deferred) return log("选择已保存在本机，连接文件夹后同步。");
   if (result?.unmanaged) return log("已取消，旧文件尚未接管，请选择对应作品库。", true);
   log(`#${id} ${choice === "cancel" ? "已取消跟踪" : "已恢复选择"}。`);
 }
@@ -318,7 +326,7 @@ async function editSettings() {
       <div class="toolbar">
         <button type="button" data-library="choose">${state.location ? "更换作品库" : "选择作品库"}</button>
         <button type="button" data-library="locate">定位目录</button>
-        ${state.location ? '<button type="button" data-library="reload">重新授权 / 载入</button><button type="button" data-library="default">切回默认目录</button>' : ""}
+        ${state.location ? '<button type="button" data-library="reload">连接文件夹</button><button type="button" data-library="default">切回默认目录</button>' : ""}
       </div>
     </section>
     <label>首次跟新作，每类取最近多少件
@@ -347,7 +355,8 @@ async function editSettings() {
 $("settingsToggle").onclick = () => run(editSettings);
 $("chooseLibrary").onclick = () => run(selectLibrary);
 $("locateLibrary").onclick = () => run(() => locateLibrary());
-$("reloadLibrary").onclick = () => run(reloadLibrary);
+$("connectFolder").onclick = $("reloadLibrary").onclick = () => run(reloadLibrary);
+$("pickOriginal").onclick = () => run(selectLibrary);
 $("helpOpen").onclick = () => run(() => dialog("使用说明", `
   <p>登录 Pixiv 后，在设置中选择作品库。迁移时复制整库及索引，新设备重新选择这个目录即可。</p>
   <p>移到卡片上，点击标题旁的加号自选、旗帜设起点、减号排除。作者名旁的小人图标可订阅作者。</p>
@@ -356,6 +365,9 @@ $("helpOpen").onclick = () => run(() => dialog("使用说明", `
   <p>一键更新按范围下载，失败页留待重试。导出 JSON 可备份订阅，换设备时请一并复制作品库。</p>`, ""));
 $("updateBtn").onclick = () => run(async () => {
   try {
+    // Only a foreground click can ask Chrome to restore folder access.
+    if (state.location) await PT.exclusive(() => PT.syncLibrary({ prompt: true }));
+    state.disconnected = false;
     await PT.request("update");
   } finally {
     if (inProgress()) await PT.request("status");
@@ -447,11 +459,13 @@ run(async () => {
   await loadPanel();
   if (state.location && !inProgress()) {
     try {
-      await PT.exclusive(() => PT.openLibrary({ refresh: true }));
+      await PT.exclusive(() => PT.syncLibrary({ refresh: true }));
     } catch (error) {
-      state.disconnected = true;
-      $("library").open = true;
-      log(error.message, true);
+      state.disconnected = error.name === "NotAllowedError";
+      if (!state.disconnected) {
+        $("library").open = true;
+        log(error.message, true);
+      }
     }
   }
 });

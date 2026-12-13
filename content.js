@@ -12,7 +12,23 @@
   const notice = document.createElement("div");
   notice.id = "pixiv-tracker-notice";
   notice.setAttribute("role", "status");
-  document.body.append(dock, notice);
+  const connect = document.createElement("button");
+  connect.id = "pixiv-tracker-connect";
+  connect.type = "button";
+  connect.hidden = true;
+  connect.textContent = "已存本机 · 连接文件夹";
+  connect.title = "打开侧栏，连接后同步选择并删除仍被取消的文件";
+  connect.onclick = async (event) => {
+    if (!event.isTrusted) return;
+    try {
+      // Preserve the user gesture required by chrome.sidePanel.open.
+      const reply = await chrome.runtime.sendMessage({ action: "connectFolder" });
+      if (!reply?.ok) throw new Error();
+    } catch {
+      toast("请点浏览器工具栏的 Pixiv 跟踪图标，再点顶部的「连接文件夹」。");
+    }
+  };
+  document.body.append(dock, notice, connect);
 
   const icons = {
     add: "M12 5v14M5 12h14",
@@ -134,6 +150,7 @@
     const message = result.selected.length ? `已选 ${result.selected.length} 张，已存 ${result.saved.length} 张，待下载 ${result.pending.length} 张`
       : "已取消此作品，后续更新会跳过";
     const unmanaged = result.unmanaged ? `，有 ${result.unmanaged} 张旧文件未接管` : "";
+    if (result.deferred) return true;
     toast((result.cleanup.length ? `有 ${result.cleanup.length} 张待清理，请重新打开选图重试` : message) + unmanaged);
     return true;
   }
@@ -324,6 +341,7 @@
         if (!confirm(`更改起点会取消 ${result.review} 件作品并删除对应文件，确定继续？`)) return;
         result = await PT.request("work", { uid: result.uid, revision: result.revision, kind, id, choice, confirmed: true });
       }
+      if (result?.deferred) return;
       if (result?.unmanaged) return toast("已取消。旧文件尚未接管，可在设置中选择对应作品库。");
       toast(choice === "cancel" ? `#${id} 已取消，后续更新会跳过${result?.removed ? "，已清理 " + result.removed + " 个文件" : ""}` :
         choice === "from" ? `跟踪起点已设为 #${id}` : `已选择 #${id}，下次更新下载`);
@@ -560,6 +578,7 @@
     if (area !== "local") return;
     let changed = false;
     for (const [key, change] of Object.entries(changes)) {
+      if (key === "libraryLocation") connect.hidden = !change.newValue?.pending;
       if (!key.startsWith("artist:")) continue;
       const uid = key.slice(7);
       if (change.newValue) records[uid] = PT.normalizeRecord(change.newValue);
@@ -567,6 +586,9 @@
       changed = true;
     }
     if (changed) refresh();
+  });
+  chrome.storage.local.get("libraryLocation").then(({ libraryLocation }) => {
+    connect.hidden = !libraryLocation?.pending;
   });
   PT.readLibrary().then((data) => { records = data; refresh(); });
   new MutationObserver((changes) => {

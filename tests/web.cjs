@@ -201,6 +201,12 @@ const card = (work, user, title, name) => `
     await picker.waitFor({ state: "detached" });
     assert.equal(await page.locator("#pixiv-tracker-dock .pt-partial").count(), 0);
     assert.equal(await page.evaluate(() => messages.filter((m) => m.action === "pageInfo").length), 3);
+    await page.evaluate(() => publish({ libraryLocation: { newValue: { pending: { 456: [] } } } }, "local"));
+    const connect = page.locator("#pixiv-tracker-connect");
+    await connect.click();
+    assert.equal(await page.evaluate(() => messages.at(-1).action), "connectFolder");
+    await page.evaluate(() => publish({ libraryLocation: { newValue: {} } }, "local"));
+    assert.equal(await connect.isVisible(), false);
     assert.deepEqual(errors, []);
     console.log("Card deduplication, layout, 137-image selection, deletion review, visible page controls and SPA updates passed.");
   } finally {

@@ -327,3 +327,43 @@ test("switching a saved whole work to a subset preserves remaining files and bro
   assert.equal(data["artist:123"].illusts.scope.mode,"new");
   assert.deepEqual([...PT.pageState(data["artist:123"].illusts,"79").saved],[1]);
 });
+
+test("pending choices survive a changed index and cannot switch to a different folder", async () => {
+  const { send, PT, data, deleted } = harness();
+  await send("subscribe", { uid: "123" });
+  const work = { uid: "123", id: "79", kind: "illusts" };
+  PT.fetchWorkOwner = async () => ({ userId: "123" });
+  data.libraryLocation = { id: "pixiv", revision: "first" };
+  PT.libraryHandle = async () => ({ queryPermission: async () => "denied" });
+  await send("work", { ...work, choice: "cancel" });
+  assert.deepEqual(data.libraryLocation.pending, { 123: ["illusts:79"] });
+  PT.libraryHandle = async () => ({ queryPermission: async () => "granted" });
+  PT.readIndex = async () => ({ id: "pixiv", revision: "other" });
+  await assert.rejects(PT.syncLibrary({ refresh: true }), /索引已变化/);
+  await assert.rejects(PT.useDefaultLibrary(), /先连接/);
+  await assert.rejects(PT.attachLibrary({}, {}), /未切换/);
+  assert.deepEqual(data["artist:123"].illusts.scope.exclude, ["79"]);
+  assert.deepEqual(deleted, []);
+});
+
+test("permission loss between removing a page and saving its receipt does not block another edit", async () => {
+  const { send, PT, data, deleted } = harness();
+  await send("subscribe", { uid: "123" });
+  await send("update");
+  const work = { uid: "123", id: "79", count: 2 };
+  const edit = (selected) => send("pages", { ...work, selected, revision: data["artist:123"].revision });
+  const commit = PT.commitChanges;
+  let calls = 0;
+  PT.commitChanges = async (patch) => {
+    if (++calls === 2) {
+      data.libraryLocation = { id: "pixiv", revision: "first" };
+      throw Object.assign(new Error("lost"), { name: "NotAllowedError" });
+    }
+    return commit(patch);
+  };
+  assert.equal((await edit([0])).deferred, true);
+  assert.deepEqual(deleted, [1]);
+  assert.deepEqual(data.libraryLocation.pending, { 123: ["illusts:79"] });
+  assert.deepEqual(Array.from((await edit([0, 1])).pending), [1]);
+  assert.deepEqual(deleted, [1]);
+});

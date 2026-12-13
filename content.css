@@ -218,3 +218,20 @@
   #pixiv-tracker-images .pt-filter span { display: none; }
   #pixiv-tracker-images .pt-gallery { grid-template-columns: repeat(auto-fill, minmax(89px, 1fr)); gap: 6px; }
 }
+
+#pixiv-tracker-connect {
+  position: fixed;
+  z-index: 2147483000;
+  right: 16px;
+  bottom: 24px;
+  background: #ffda91;
+  border: 1px solid #ffedcc;
+  box-shadow: 0 2px 10px #0003;
+  border-radius: 9px;
+  padding: 9px 13px;
+  font: 600 13px/1.4 system-ui, sans-serif;
+  color: #332411;
+  cursor: pointer;
+}
+#pixiv-tracker-connect[hidden] { display: none; }
+#pixiv-tracker-notice:has(+ #pixiv-tracker-connect:not([hidden])) { bottom: 135px; }

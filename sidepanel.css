@@ -51,6 +51,10 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 #addInput, #updateBtn, .identity { flex: 1; }
 #updateBtn { padding: 9px; }
+#folderAccess { padding: 12px; background: #30271d; border: 1px solid #8c6938; border-radius: 10px; }
+#folderAccess strong { color: var(--warn); }
+#folderAccess .hint { margin: 4px 0 10px; color: #eee0c9; }
+#folderAccess .toolbar { flex-wrap: wrap; }
 #library { border-radius: 9px; background: var(--card); padding: 8px 10px; }
 summary { cursor: pointer; color: var(--muted); }
 #library .hint, #library .toolbar { margin-top: 8px; }

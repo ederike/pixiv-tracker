@@ -186,6 +186,74 @@ const assert = require("node:assert/strict");
     });
     assert.deepEqual(disk, [[[0,45,299],[0,45,299],3], [[45,299],[45,299],0], [[45,98,299],[45,98,299],1]]);
     console.log("Selected pages, actual library files and incremental image counts agree.");
+
+    // Use real files in the isolated Chrome profile. Simulate the worker
+    // losing read/write permission after finishing an update from a start ID.
+    await page.evaluate(async () => {
+      const id = "99001", uid = "99000";
+      window.work = (choice) => PT.request("work", { uid, id, kind: "illusts", choice });
+      window.select = async (selected) => {
+        const { count, revision } = await PT.request("pageInfo", { uid, id });
+        return PT.request("pages", { id, uid, selected, count, revision, confirmed: true });
+      };
+      await work("from");
+      await PT.request("update");
+      const { root } = await PT.openLibrary();
+      window.filePages = async () => {
+        const files = [];
+        for await (const name of (await root.getDirectoryHandle("Fixture_UID_99000")).keys()) {
+          files.push(PT.parseDownloadName(name).page);
+        }
+        return files.sort((a, b) => a - b);
+      };
+    });
+    assert.deepEqual(await page.evaluate(async () => {
+      await select([45, 299]);
+      const removed = await filePages();
+      await select([45, 98, 299]);
+      const beforeUpdate = await filePages();
+      await PT.request("update");
+      return [removed, beforeUpdate, await filePages()];
+    }), [[45,299], [45,299], [45,98,299]]);
+    await worker.evaluate(() => {
+      self.originalHandle = PT.libraryHandle;
+      PT.libraryHandle = async () => ({ queryPermission: async () => "prompt" });
+    });
+    assert.deepEqual(await page.evaluate(async () => {
+      const first = await select([45, 299]);
+      const cancel = await work("cancel");
+      const restore = await work("want");
+      const last = await select([98, 299]);
+      return [first.deferred, cancel.deferred, restore.deferred, last.selected, await filePages()];
+    }), [true, true, true, [98,299], [45,98,299]]);
+    await page.locator("#connectFolder").waitFor();
+    await worker.evaluate(() => { PT.libraryHandle = self.originalHandle; });
+    await page.evaluate(() => {
+      const handle = PT.libraryHandle;
+      window.prompts = 0;
+      PT.libraryHandle = async (...args) => {
+        const dir = await handle(...args);
+        dir.queryPermission = async () => prompts ? "granted" : "prompt";
+        dir.requestPermission = async () => {
+          if (!navigator.userActivation.isActive) throw new Error("Missing user gesture");
+          prompts++;
+          return "granted";
+        };
+        return dir;
+      };
+    });
+    await page.locator("#connectFolder").click();
+    await page.locator("#folderAccess").waitFor({ state: "hidden" });
+    await page.waitForFunction(() => !state.busy);
+    assert.deepEqual(await page.evaluate(async () => {
+      const { data } = await PT.openLibrary();
+      const bucket = data.artists["99000"].illusts;
+      const connected = await filePages();
+      await PT.request("update");
+      return [bucket.scope.fromId, bucket.pages["99001"].selected, connected, await filePages()];
+    }), ["99001", [98,299], [98,299], [98,299]]);
+    assert.equal(await page.evaluate(() => prompts), 1);
+    console.log("From-ID tracking, immediate deletion, delayed re-download and offline changes across reconnect passed.");
   } finally {
     await browser.close();
   }

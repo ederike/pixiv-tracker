@@ -101,6 +101,13 @@ async function smoke() {
     } }));
     assert.match(await page.locator("#imageLabel").textContent(), /已保存 3\/5 张/);
     assert.equal(await page.locator("#imageProgress").evaluate((bar) => bar.position), 0.6);
+    await page.evaluate(() => chrome.storage.local.set({
+      libraryLocation: { name: "pixiv", pending: { 123: ["illusts:81"] } },
+    }));
+    await page.locator("#connectFolder").waitFor();
+    assert.equal(await page.locator("#library").evaluate((node) => node.open), false);
+    await fits();
+    assert.match(await page.locator("#folderMessage").textContent(), /pixiv/);
     assert.deepEqual(errors, []);
     console.log("Panel and settings at 355px and 310px, per-image stats, artwork links and restore passed.");
   } finally {

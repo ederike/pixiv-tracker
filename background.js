@@ -41,8 +41,8 @@ async function pageAction({ action, id, uid, count, selected, revision, confirme
       enabled: !!pages.length, illusts: { scope: { mode: "selected" } } });
   }
   if (meta.published) rec.illusts.published[id] = meta.published;
-  const { record, removed, unmanaged } = await PT.selectPages(rec, id, count, pages);
-  return { ...pageInfo(record, meta), removed, unmanaged };
+  const { record, removed, unmanaged, deferred } = await PT.selectPages(rec, id, count, pages);
+  return { ...pageInfo(record, meta), removed, unmanaged, deferred };
 }
 
 async function subscribe({ uid, kind, id, choice = "want" }) {
@@ -64,7 +64,7 @@ async function subscribe({ uid, kind, id, choice = "want" }) {
     }
   }
   if (kind && ["cancel", "exclude", "delete"].includes(choice)) {
-    return PT.cancelWorks(rec, [{ kind, id }]);
+    return PT.cancelWorks(rec, [{ kind, id }], { defer: true });
   }
   if (kind) {
     const next = PT.chooseWork(rec, kind, id, choice);
@@ -79,8 +79,8 @@ async function subscribe({ uid, kind, id, choice = "want" }) {
     }
     rec.enabled = true;
   }
-  await PT.saveArtist(rec);
-  return { uid, name: rec.userName };
+  const library = await PT.saveTracking(rec);
+  return { uid, name: rec.userName, deferred: library?.deferred };
 }
 
 async function planArtist(rec, limit) {
@@ -108,7 +108,7 @@ async function planArtist(rec, limit) {
 }
 
 async function updateAll() {
-  const library = await PT.openLibrary();
+  const library = await PT.syncLibrary();
   const records = await PT.readLibrary();
   const artists = Object.values(records).filter((a) => a.enabled && (a.downloadIllusts || a.downloadNovels));
   if (!artists.length) throw new Error("还没有启用的订阅，请先添加作者或作品。");
@@ -180,6 +180,9 @@ async function updateAll() {
 
 async function handle(message, sender) {
   const { action, uid, kind, id } = message;
+  if (action === "connectFolder" && sender.tab) {
+    return chrome.sidePanel.open({ tabId: sender.tab.id });
+  }
   if (action === "protocol") return PT.PROTOCOL;
   if (action === "pageInfo") return pageAction(message);
   if (action === "pages") return PT.exclusive(() => pageAction(message));
@@ -215,16 +218,17 @@ async function handle(message, sender) {
         const owner = await PT.fetchWorkOwner(kind, id);
         if (owner.userId !== uid) throw new Error("作者与作品不匹配。");
       }
-      if (["cancel", "exclude", "delete"].includes(message.choice)) return PT.cancelWorks(record, [{ kind, id }]);
+      if (["cancel", "exclude", "delete"].includes(message.choice)) return PT.cancelWorks(record, [{ kind, id }], { defer: true });
       const next = PT.chooseWork(record, kind, id, message.choice);
       const leaving = message.choice === "from" ? PT.leavingScope(record, next) : [];
       if (leaving.length) {
         if (!message.confirmed || message.revision !== record.revision) {
           return { review: leaving.length, uid, revision: record.revision };
         }
-        return PT.cancelWorks(next, leaving);
+        return PT.cancelWorks(next, leaving, { defer: true });
       }
-      await PT.saveArtist(next);
+      const library = await PT.saveTracking(next);
+      return { deferred: library?.deferred };
     });
   }
   if (sender.tab && !sender.url?.startsWith(chrome.runtime.getURL(""))) throw new Error("请在侧栏管理。");
