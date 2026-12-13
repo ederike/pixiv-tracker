@@ -1,47 +1,220 @@
-#pixiv-tracker-follow-btn {
-  position: fixed;
-  right: 18px;
-  bottom: 88px;
-  z-index: 2147483000;
+.pt-title-line {
+  display: flex !important;
+  align-items: center;
+  min-width: 0;
+}
+.pt-title-line > a {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+  vertical-align: middle;
+  margin-inline-start: 4px;
+  color: inherit;
+}
+.pt-actions.pt-below { display: flex; justify-content: flex-end; margin: 3px 0; }
+.pt-actions .pt-button {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 4px;
+  appearance: none;
+  margin: 0;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  color: inherit;
+  background: transparent;
   border: 0;
-  border-radius: 999px;
-  padding: 10px 14px;
-  background: #0096fa;
-  color: #fff;
-  font: 600 13px/1.2 system-ui, sans-serif;
-  box-shadow: 0 8px 24px rgba(0, 150, 250, 0.35);
+  border-radius: 6px;
   cursor: pointer;
+  font: 600 12px/1.3 system-ui, sans-serif;
 }
-
-#pixiv-tracker-follow-btn:disabled {
-  background: #3a4658;
-  box-shadow: none;
-  cursor: default;
+.pt-button svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-
-a.pixiv-tracker-work {
-  position: relative;
-}
-
-.pixiv-tracker-from-here {
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: 8px;
-  z-index: 5;
-  opacity: 0;
-  pointer-events: none;
-  border: 0;
-  border-radius: 8px;
-  padding: 6px 8px;
-  background: rgba(0, 150, 250, 0.94);
-  color: #fff;
-  font: 600 12px/1.2 system-ui, sans-serif;
-  cursor: pointer;
-}
-
-a.pixiv-tracker-work:hover > .pixiv-tracker-from-here,
-.pixiv-tracker-from-here:focus {
+.pt-actions .pt-button span, .pt-toggle svg:nth-of-type(2) { display: none; }
+.pt-actions .pt-extra { opacity: .72; }
+.pt-actions .pt-on { color: #10b389; background: #10b3891a; }
+.pt-actions .pt-wait { color: #e39721; }
+.pt-actions .pt-start { color: #139dff; }
+.pt-actions .pt-off { color: #9298a5; }
+.pt-actions .pt-button:hover, .pt-actions .pt-button:focus-visible {
   opacity: 1;
-  pointer-events: auto;
+  background: #1595ff22;
+  color: #149cff;
+}
+.pt-actions .pt-danger, .pt-actions .pt-toggle:hover, .pt-actions .pt-toggle:focus-visible {
+  color: #f25b66;
+  background: #fa576421;
+}
+.pt-toggle:is(:hover, :focus-visible) svg:first-of-type { display: none; }
+.pt-toggle:is(:hover, :focus-visible) svg:nth-of-type(2) { display: block; }
+.pt-button:disabled { opacity: .5; cursor: progress; }
+@media (hover: hover) {
+  .pt-host:not(:hover):not(:focus-within) .pt-actions:not(:hover):not(:focus-within) .pt-extra {
+    opacity: 0;
+    width: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+}
+#pixiv-tracker-dock, #pixiv-tracker-notice {
+  position: fixed;
+  z-index: 2147483000;
+  right: 16px;
+  color: #f5f7fa;
+  background: #182235f5;
+  border: 1px solid #ffffff30;
+  box-shadow: 0 4px 18px #0003;
+  border-radius: 10px;
+  font: 13px/1.5 system-ui, sans-serif;
+}
+#pixiv-tracker-dock { bottom: 78px; padding: 4px; }
+#pixiv-tracker-dock .pt-actions { margin: 0; }
+#pixiv-tracker-dock .pt-button { padding: 6px 9px; width: auto; height: 30px; }
+#pixiv-tracker-dock .pt-button span:first-of-type { display: inline; }
+#pixiv-tracker-dock .pt-toggle:is(:hover, :focus-visible) span:first-of-type { display: none; }
+#pixiv-tracker-dock .pt-toggle:is(:hover, :focus-visible) span:last-of-type { display: inline; }
+#pixiv-tracker-notice { bottom: 18px; padding: 9px 12px; max-width: min(390px, 88vw); pointer-events: none; }
+#pixiv-tracker-notice:empty, #pixiv-tracker-dock:empty { display: none; }
+.pt-actions .pt-partial { width: auto; gap: 3px; padding: 0 4px; font-variant-numeric: tabular-nums; }
+.pt-actions .pt-partial span { display: inline; }
+#pixiv-tracker-dock:not(:empty) {
+  max-width: calc(100vw - 40px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: end;
+}
+.pt-actions.pt-image-control {
+  position: fixed;
+  z-index: 2147482999;
+  color: white;
+  background: #102034ed;
+  box-shadow: 0 2px 10px #0003;
+  border: 1px solid #ffffff36;
+  border-radius: 20px;
+  overflow: hidden;
+}
+.pt-image-control .pt-button { width: auto; height: 34px; padding: 0 12px; color: #c7ebff; }
+.pt-image-control .pt-on { color: #80f7da; }
+.pt-image-control .pt-wait { color: #ffda8b; }
+.pt-image-control .pt-button span:first-of-type { display: inline; }
+.pt-image-control .pt-toggle:is(:hover, :focus-visible) span:first-of-type { display: none; }
+.pt-image-control .pt-toggle:is(:hover, :focus-visible) span:last-of-type { display: inline; }
+.pt-image-control .pt-toggle:is(:hover, :focus-visible) { color: #ffacb2; }
+
+#pixiv-tracker-images {
+  color-scheme: dark;
+  color: #eef4ff;
+  background: #101722;
+  width: min(calc(100vw - 24px), 780px);
+  max-width: none;
+  box-sizing: border-box;
+  margin: auto;
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid #354359;
+  box-shadow: 0 12px 72px #0007;
+  font: 14px/1.45 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+#pixiv-tracker-images[open] { display: flex; flex-direction: column; max-height: 90dvh; gap: 12px; }
+#pixiv-tracker-images::backdrop { background: #050912bf; }
+#pixiv-tracker-images :is(header, footer, .pt-ranges, .pt-filter) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  gap: 8px;
+}
+#pixiv-tracker-images :is(header, footer) > div { min-width: 0; }
+#pixiv-tracker-images strong { font: 650 16px/1.5 system-ui, sans-serif; }
+#pixiv-tracker-images p { margin: 2px 0 0; font-size: 13px; color: #b3c0d5; }
+#pixiv-tracker-images .pt-caption { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+#pixiv-tracker-images .pt-error { color: #ff999f; }
+#pixiv-tracker-images .pt-error:empty { display: none; }
+#pixiv-tracker-images :is(button, select, input[type=text]) {
+  color: inherit;
+  font: 500 13px/1.5 system-ui, sans-serif;
+  background: #1c283a;
+  border-radius: 8px;
+  border: 1px solid #354359;
+  padding: 6px 10px;
+  margin: 0;
+  cursor: pointer;
+  white-space: nowrap;
+}
+#pixiv-tracker-images input[type=text] { flex: 1; cursor: text; min-width: 0; background: #0b111b; }
+#pixiv-tracker-images [data-close] { font-size: 20px; line-height: 1; color: #d4dced; }
+#pixiv-tracker-images [data-save] { padding: 9px 14px; font-weight: 650; background: #57caff; color: #071c2d; }
+#pixiv-tracker-images [data-save].pt-removing { color: #31060c; background: #ff9da6; }
+#pixiv-tracker-images button:disabled { cursor: default; opacity: .5; }
+#pixiv-tracker-images button:hover:not(:disabled) { border-color: #57caff; }
+#pixiv-tracker-images :focus-visible { outline: 2px solid #57caff; outline-offset: 1px; }
+#pixiv-tracker-images .pt-filter { justify-content: start; flex-wrap: wrap; color: #c1cee1; font-size: 13px; }
+#pixiv-tracker-images .pt-filter label { display: flex; gap: 5px; align-items: center; cursor: pointer; }
+#pixiv-tracker-images .pt-filter input { accent-color: #57caff; margin: 0; }
+#pixiv-tracker-images .pt-filter span { margin-left: auto; }
+#pixiv-tracker-images .pt-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(109px, 1fr));
+  grid-auto-rows: max-content;
+  align-content: start;
+  gap: 9px;
+  padding: 3px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  min-height: 75px;
+}
+#pixiv-tracker-images .pt-gallery button {
+  padding: 0;
+  overflow: hidden;
+  border: 2px solid #2a374a;
+  color: #d2deee;
+  background: #1a2536;
+}
+#pixiv-tracker-images .pt-gallery button[aria-pressed=true] {
+  color: #56efc7;
+  background: #103434;
+  border-color: #29d3ae;
+}
+#pixiv-tracker-images .pt-gallery button.pt-removing { color: #ff9da6; border-color: #c25d68; background: #44222a; }
+#pixiv-tracker-images .pt-gallery img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  object-fit: contain;
+  background: #090e16;
+}
+#pixiv-tracker-images .pt-gallery span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 7px;
+  min-height: 20px;
+}
+#pixiv-tracker-images .pt-gallery small { font-size: 12px; }
+#pixiv-tracker-images .pt-gallery button[aria-pressed=true] small::before { content: "✓ "; }
+#pixiv-tracker-images footer { border-top: 1px solid #354359; padding-top: 10px; }
+@media (max-width: 480px) {
+  #pixiv-tracker-images { padding: 12px; }
+  #pixiv-tracker-images .pt-filter span { display: none; }
+  #pixiv-tracker-images .pt-gallery { grid-template-columns: repeat(auto-fill, minmax(89px, 1fr)); gap: 6px; }
 }

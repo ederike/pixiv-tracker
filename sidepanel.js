@@ -1,1003 +1,457 @@
-const state = {
-  artists: [],
-  records: {},
-  settings: { ...PT.DEFAULT_SETTINGS },
-  root: null,
-  rootLabel: "",
-  busy: false,
-  filter: "",
-};
-
-const HELP_TEXT = `点一次「更新跟踪」就会做这些事，不用自己去改 Powerful Pixiv Downloader：
-
-1. 读取跟踪名单里每位作者自己文件夹中的 pixiv-tracker.json。
-2. 每成功保存一个文件，立刻把作品 ID 写进这位作者的记录。删掉不喜欢的图之后，记录还在，下次只跟更新的，不会把删掉的再下回来。
-3. 新文件保存到你选中的下载目录里的画师文件夹，例如目录叫 pixiv，就进 pixiv/画师文件夹/，不会出现在 pixiv 旁边。
-4. 只帮你打开「自动开始下载」，好让这次抓取自己开始。
-
-记录文件就在对应作者文件夹里，文件名是 pixiv-tracker.json。换电脑时复制整个下载目录，在新浏览器里再选一次这个目录即可。
-
-下面这些插件改不了，只需要做一次：
-
-1. 安装 Powerful Pixiv Downloader，并加载本跟踪插件。
-2. 在本插件里选择下载根目录。这个目录要和 Chrome 的默认下载位置是同一个文件夹。
-3. 打开 Chrome 的下载设置，关闭「下载前询问每个文件的保存位置」。
-4. 浏览器里登录 Pixiv。
-
-如果某位作者还没有用户 ID，点「匹配未填 ID」，或在作者主页点「加入跟踪」。`;
-
 const $ = (id) => document.getElementById(id);
-
-function openHelp() {
-  $("helpText").value = HELP_TEXT;
-  $("helpModal").classList.remove("hidden");
+const labels = PT.LABELS;
+const flags = PT.FLAGS;
+const state = {
+  records: {},
+  location: null,
+  disconnected: false,
+  busy: false,
+  progress: null,
+  settings: { ...PT.DEFAULT_SETTINGS },
+};
+function esc(text) {
+  return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
-function closeHelp() {
-  $("helpModal").classList.add("hidden");
-}
-
-let rematchArtistId = "";
-
-function openRematch(artistId) {
-  const artist = state.artists.find((item) => item.id === artistId);
-  if (!artist) return;
-  rematchArtistId = artistId;
-  $("rematchTitle").textContent = `更新匹配：${artist.folder || artist.userName || "作者"}`;
-  $("rematchInput").value = artist.userId ? `https://www.pixiv.net/users/${artist.userId}` : "";
-  $("rematchModal").classList.remove("hidden");
-  $("rematchInput").focus();
-}
-
-function closeRematch() {
-  rematchArtistId = "";
-  $("rematchModal").classList.add("hidden");
-}
-
-async function submitRematch() {
-  const artist = state.artists.find((item) => item.id === rematchArtistId);
-  if (!artist) return;
-  const parsed = PT.parseUserInput($("rematchInput").value);
-  if (!parsed?.userId) throw new Error("请粘贴作者主页链接，或填写用户 ID。");
-  const user = await resolveInput(parsed.userId);
-  await addArtistFromUser(user, artist.folder);
-  closeRematch();
-  log(`已把文件夹 ${artist.folder} 改绑到 ${user.userName}（ID ${user.userId}）。`);
-}
-
-async function trackFromWork(user, work) {
-  await addArtistFromUser(user);
-  const artist = state.artists.find((item) => item.userId === user.userId) || state.artists.find((item) => item.folder === user.userName);
-  if (!artist) return;
-  if (work.kind === "novels") artist.downloadNovels = true;
-  const record = PT.setTrackStart(state.records[artist.folder] || PT.normalizeRecord(null, artist), work.kind, work);
-  state.records[artist.folder] = await writeArtistRecord(artist, record);
-  await persistLibrary();
-  render();
-  log(`${artist.userName} 的追踪起点已设为作品 ${work.id}。下次更新会从这篇本身开始下载，更早的不会下载。`);
-  const data = await chrome.storage.local.get("job");
-  const pendingStarts = (data.job?.pendingStarts || []).filter(
-    (item) => !(item.user?.userId === user.userId && item.work?.id === work.id)
-  );
-  await PT.saveJob({ ...(data.job || {}), pendingStarts });
-}
-
-function log(line) {
-  const box = $("log");
+function log(message, warning = false) {
   const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-  box.textContent = `[${stamp}] ${line}\n${box.textContent}`.slice(0, 6000);
+  $("status").textContent = message;
+  $("status").className = warning ? "warn" : "";
+  $("status").title = message;
+  $("log").textContent = `[${stamp}] ${message}\n${$("log").textContent}`.slice(0, 12000);
+  if (warning) $("activity").open = true;
 }
 
-async function persistCache() {
-  state.artists.forEach((artist) => {
-    const rec = state.records[artist.folder];
-    if (!rec) return;
-    Object.assign(rec, PT.artistPrefs(artist, rec));
+function enabledKinds(artist) {
+  return PT.KINDS.filter((kind) => artist[flags[kind]]);
+}
+
+function scopeText(bucket) {
+  const { mode, ranges, ids, fromId, exclude } = bucket.scope;
+  const parts = [];
+  if (mode === "new") parts.push(bucket.startId ? `跟新作 ≥ #${bucket.startId}` : "跟新作");
+  if (mode === "from") parts.push(`从 #${fromId} 起`);
+  if (ranges.length) parts.push(ranges.length === 1 ? `${ranges[0].start} 至 ${ranges[0].end}` : `${ranges.length} 段日期`);
+  if (ids.length) parts.push(`指定 ${ids.length} 件`);
+  if (!parts.length) parts.push("自选为空");
+  if (exclude.length) parts.push(`忽略 ${exclude.length}`);
+  return parts.join(" · ");
+}
+
+function dialog(title, html, confirm, read = () => true, setup) {
+  const modal = $("modal");
+  $("modalTitle").textContent = title;
+  $("modalContent").innerHTML = html;
+  $("modalError").textContent = "";
+  $("confirm").textContent = confirm;
+  $("confirm").disabled = false;
+  $("cancel").hidden = !confirm;
+  if (!confirm) $("confirm").textContent = "知道了";
+  return new Promise((resolve) => {
+    let result = null;
+    modal.onclose = () => resolve(result);
+    modal.oncancel = (event) => { if (modal.inert) event.preventDefault(); };
+    $("cancel").onclick = () => modal.close();
+    $("modalForm").onsubmit = async (event) => {
+      event.preventDefault();
+      if (modal.inert) return;
+      const label = $("confirm").textContent;
+      try {
+        const value = read();
+        if (value instanceof Promise) {
+          modal.inert = true;
+          $("confirm").textContent = "正在保存…";
+          result = await value;
+        } else result = value;
+        modal.close();
+      } catch (error) {
+        $("modalError").textContent = error.message;
+      } finally {
+        modal.inert = false;
+        $("confirm").textContent = label;
+      }
+    };
+    setup?.();
+    modal.showModal();
+    $("modalContent").scrollTop = 0;
   });
-  await PT.saveArtists(state.artists);
-  await PT.saveRecords(state.records);
-  await PT.saveSettings(state.settings);
-  await chrome.storage.local.set({ rootLabel: state.rootLabel });
 }
 
-async function persistLibrary() {
-  await persistCache();
-  if (!state.root) return;
-  await PT.writeIndex(state.root, state.artists);
+function inProgress() {
+  return ["checking", "downloading"].includes(state.progress?.stage);
 }
 
-async function writeArtistRecord(artist, record) {
-  if (!state.root) throw new Error("请先选择下载目录。");
-  const saved = await PT.ensureArtistFolder(state.root, artist, record);
-  state.records[artist.folder] = saved.record;
-  return saved.record;
+function renderProgress() {
+  const job = state.progress;
+  $("stopBtn").hidden = !inProgress();
+  $("updateBtn").disabled = state.busy || inProgress();
+  $("progress").hidden = !job;
+  const showImages = job?.imageTotal > 0;
+  $("imageProgress").hidden = $("imageLabel").hidden = !showImages;
+  if (showImages) {
+    $("imageLabel").textContent = `本轮图片 · 已保存 ${job.imageSaved}/${job.imageTotal} 张`;
+    $("imageProgress").max = job.imageTotal;
+    $("imageProgress").value = job.imageSaved;
+  }
+  $("issues").hidden = !job?.errors?.length;
+  $("errors").textContent = job?.errors?.join("\n") || "";
+  if (!job) {
+    $("progressLabel").textContent = "按订阅范围直接下载，排除项始终跳过";
+    return;
+  }
+  const checked = `已检查 ${job.checked}/${job.artistCount} 位作者`;
+  const completed = job.saved + job.failed;
+  const checking = job.stage === "checking";
+  const phases = { checking: "检查中", downloading: "下载中", complete: "已完成", warning: "有异常", paused: "已暂停" };
+  const date = new Date(job.started).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  $("progressLabel").textContent = `${phases[job.stage]} · ${checked}${checking ? "" :
+    ` · 已处理 ${completed}/${job.total} 件 · 成功 ${job.saved} · 失败 ${job.failed}`}\n${job.current || date}`;
+  $("progress").max = (checking ? job.artistCount : job.total) || 1;
+  $("progress").value = checking ? job.checked : job.total ? completed : job.stage === "complete" ? 1 : 0;
+}
+
+const bulkActions = [
+  ["selectAll", "enabled", ""],
+  ["selectIllusts", "downloadIllusts", "图片"],
+  ["selectNovels", "downloadNovels", "小说"],
+];
+
+function filteredArtists() {
+  const query = $("filterInput").value.trim().toLowerCase();
+  return Object.values(state.records).filter((a) => `${a.userName} ${a.userId}`.toLowerCase().includes(query));
+}
+
+// Artist records are replaced after every storage write. Reuse counts for
+// unchanged artists while filtering or downloading another artist's work.
+const imageCounts = new WeakMap();
+function imageSummary(bucket) {
+  if (!imageCounts.has(bucket)) imageCounts.set(bucket, PT.imageStats(bucket));
+  return imageCounts.get(bucket);
+}
+
+function imageText({ selected, saved, pending, cleanup, unknown }) {
+  const parts = [`已选 ${selected} 张`, `已存 ${saved} 张`, `待下 ${pending} 张`];
+  if (cleanup) parts.push(`待清理 ${cleanup} 张`);
+  if (unknown) parts.push(`${unknown} 件张数待查`);
+  return parts.join(" · ");
 }
 
 function render() {
-  $("rootLabel").textContent = state.rootLabel ? `下载目录：${state.rootLabel}` : "还没有选择下载目录";
-  $("firstSyncLimit").value = state.settings.firstSyncLimit;
-  $("updateBtn").disabled = state.busy;
-  $("restoreOneBtn").disabled = state.busy;
-  $("rescanBtn").disabled = state.busy;
-  $("matchBtn").disabled = state.busy;
-  $("pickRoot").disabled = state.busy;
-  const noArtists = state.artists.length === 0;
-  $("selectAll").disabled = state.busy || noArtists;
-  $("selectIllusts").disabled = state.busy || noArtists;
-  $("selectNovels").disabled = state.busy || noArtists;
-  $("selectAll").textContent = allArtistsOn("enabled") ? "全不选" : "全选";
-  $("selectIllusts").textContent = allArtistsOn("downloadIllusts") ? "全不选图片" : "全选图片";
-  $("selectNovels").textContent = allArtistsOn("downloadNovels") ? "全不选小说" : "全选小说";
-
-  const query = state.filter.trim().toLowerCase();
+  $("rootLabel").textContent = libraryLabel();
+  $("rootHint").textContent = libraryHint();
+  $("chooseLibrary").textContent = state.location ? "更换作品库" : "选择作品库";
+  $("reloadLibrary").hidden = !state.location;
+  $("reloadLibrary").textContent = state.disconnected ? "重新授权" : "重新载入";
+  const artists = Object.values(state.records);
+  const buckets = artists.flatMap((a) => [a.illusts, a.novels]);
+  const count = (fn) => buckets.reduce((sum, bucket) => sum + fn(bucket), 0);
+  const stats = [["作者", artists.length], ["已存作品", count((b) => b.ids.length)],
+    ["待下作品", count((b) => b.pending.length)], ["排除作品", count((b) => b.scope.exclude.length)]];
+  $("stats").innerHTML = stats.map(([name, n]) => `<div><b>${n}</b><small>${name}</small></div>`).join("");
+  const total = { selected: 0, saved: 0, pending: 0, cleanup: 0, unknown: 0 };
+  for (const artist of artists) {
+    const summary = imageSummary(artist.illusts);
+    for (const key of Object.keys(total)) total[key] += summary[key];
+  }
+  $("imageStats").textContent = imageText(total);
+  const filtered = filteredArtists();
+  $("counts").textContent = `${artists.filter((a) => a.enabled).length} 位启用 · 显示 ${filtered.length} 位`;
+  for (const [id, flag, name] of bulkActions) {
+    $(id).textContent = (filtered.length && filtered.every((a) => a[flag]) ? "全不选" : "全选") + name;
+  }
   const list = $("list");
   list.replaceChildren();
-  const artists = state.artists.filter((artist) => {
-    if (!query) return true;
-    return `${artist.userName} ${artist.userId} ${artist.folder}`.toLowerCase().includes(query);
-  });
-
-  if (!artists.length) {
-    const empty = document.createElement("p");
-    empty.className = "hint";
-    empty.textContent = "跟踪名单是空的。选择已有下载目录，或添加一个作者。";
-    list.append(empty);
-    return;
+  if (!filtered.length) {
+    list.innerHTML = `<p class="empty hint">${artists.length ? "没有匹配的作者" : "在 Pixiv 作者主页点「跟踪作者」，或将鼠标移到作品上点加号自选。"}</p>`;
   }
-
-  for (const artist of artists) {
-    const rec = state.records[artist.folder] || PT.EMPTY_RECORD();
-    const stats = PT.recordStats(rec);
+  for (const rec of filtered) {
     const card = document.createElement("article");
     card.className = "card";
+    card.dataset.uid = rec.userId;
+    const avatar = /^https:\/\/[is]\.pximg\.net\//.test(rec.avatar) ?
+      `<img src="${esc(rec.avatar)}" alt="">` : esc([...rec.userName][0] || "P");
+    const checkbox = (key, title) => `<label><input type="checkbox" data-flag="${key}" title="仅暂停或恢复更新，不删除作品" aria-label="${title || "启用作者更新"}" ${rec[key] ? "checked" : ""}>${title}</label>`;
+    const pending = rec.illusts.pending.length + rec.novels.pending.length;
     card.innerHTML = `
-      <div class="card-top">
-        <button type="button" data-rematch="${escapeHtml(artist.id)}">更新匹配</button>
-      </div>
-      <header>
-        <input type="checkbox" data-enable="${artist.id}" ${artist.enabled ? "checked" : ""} />
-        ${artist.avatar ? `<img alt="" src="${escapeHtml(artist.avatar)}" />` : ""}
-        <div>
-          <h2>${escapeHtml(artist.userName || artist.folder || "未命名")}</h2>
-          <div class="meta">${artist.userId ? `ID ${artist.userId}` : `<span class="warn">还没有用户 ID</span>`} · 文件夹 ${escapeHtml(artist.folder || "未设置")}</div>
+      <div class="card-head">
+        ${checkbox("enabled", "")}
+        <div class="avatar">${avatar}</div>
+        <div class="identity">
+          <h3><a href="https://www.pixiv.net/users/${rec.userId}" target="_blank" rel="noopener">${esc(rec.userName || rec.userId)} ↗</a></h3>
+          <div class="hint">UID ${rec.userId}</div>
         </div>
-      </header>
-      <div class="meta">插画追踪　最早 ${formatPublish(stats.illustEarliest)}　最新 ${formatPublish(stats.illustLatest)}</div>
-      <div class="meta">小说追踪　最早 ${formatPublish(stats.novelEarliest)}　最新 ${formatPublish(stats.novelLatest)}</div>
-      <div class="kind-options">
-        <label><input type="checkbox" data-illust="${escapeHtml(artist.id)}" ${artist.downloadIllusts !== false ? "checked" : ""} /> 下载图片</label>
-        <label><input type="checkbox" data-novel="${escapeHtml(artist.id)}" ${artist.downloadNovels === true ? "checked" : ""} /> 下载小说</label>
+        <small class="${pending ? "warn" : rec.enabled ? "ok" : ""}">${!rec.enabled ? "已暂停" : pending ? pending + " 件待下载" : "跟踪中"}</small>
       </div>
-      <div class="row">
-        <button type="button" data-folder="${encodeURIComponent(artist.folder || "")}">打开文件夹</button>
-        <button type="button" data-open="${artist.userId || ""}">打开主页</button>
-        <button type="button" data-match="${artist.id}">匹配 ID</button>
-        <button type="button" data-clear="${artist.id}">移除记录</button>
+      <div class="flags">${checkbox("downloadIllusts", "图片")}${checkbox("downloadNovels", "小说")}</div>
+      <div class="scope-summary">${enabledKinds(rec).map((kind) => {
+        const bucket = rec[kind];
+        return `<div><span>${labels[kind]}</span>${esc(scopeText(bucket))}<br>
+          <small>已存 ${bucket.ids.length} 件${bucket.latestId ? " · 最新 #" + bucket.latestId : ""}</small>
+          ${kind === "illusts" ? `<small class="image-count">${imageText(imageSummary(bucket))}</small>` : ""}</div>`;
+      }).join("") || "未选择作品类型"}</div>
+      <div class="toolbar">
+        <button data-action="scope">跟踪范围</button>
+        <button data-action="works">作品管理</button>
+        <button data-action="folder">打开目录</button>
       </div>
-    `;
+      <div class="tools">
+        <button class="quiet" data-action="rebuild">从文件夹重算</button>
+        <button class="quiet danger" data-action="clear">取消跟踪</button>
+      </div>`;
     list.append(card);
   }
+  document.querySelectorAll("main button:not(#stopBtn), main input:not(#filterInput), .topline button")
+    .forEach((el) => { el.disabled = state.busy || inProgress(); });
+  renderProgress();
 }
 
-function formatPublish(value) {
-  const ms = Date.parse(value || "");
-  if (!Number.isFinite(ms)) return "无";
-  const text = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Tokyo",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(new Date(ms));
-  return text.replace(/\//g, "-");
-}
-
-function escapeHtml(text) {
-  return String(text)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
-
-async function connectRoot(handle, announce = true) {
-  const ok = await PT.ensureHandlePermission(handle);
-  if (!ok) throw new Error("没有这个目录的读写权限。");
-  state.root = handle;
-  state.rootLabel = handle.name;
-  const restored = await PT.restoreLibrary(handle, state.artists);
-  state.artists = restored.artists;
-  state.records = restored.records;
-  await persistCache();
-  if (announce) {
-    const missing = state.artists.filter((artist) => !artist.userId).length;
-    log(`已从「${handle.name}」恢复 ${state.artists.length} 个作者。已有记录文件的会从最新水位继续。${missing ? `还有 ${missing} 个没有用户 ID，点「匹配未填 ID」。` : ""}`);
-  }
-  render();
-  await consumePendingTracks();
-}
-
-async function ensureRoot() {
-  if (state.root) {
-    const ok = await PT.ensureHandlePermission(state.root);
-    if (ok) return state.root;
-    state.root = null;
-  }
-  const saved = await PT.loadRootHandle();
-  if (saved) {
-    const ok = await PT.ensureHandlePermission(saved);
-    if (!ok) throw new Error("没有这个目录的读写权限。");
-    state.root = saved;
-    state.rootLabel = saved.name;
-    await chrome.storage.local.set({ rootLabel: state.rootLabel });
-    return state.root;
-  }
-  throw new Error("请先选择下载目录。换电脑时选中复制过来的那个文件夹即可。");
-}
-
-const CONTENT_FILES = [
-  "lib/constants.js",
-  "lib/ids.js",
-  "lib/records.js",
-  "lib/pixiv.js",
-  "lib/ppd.js",
-  "content.js",
-];
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function waitForTabComplete(tabId) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      chrome.tabs.onUpdated.removeListener(onUpdated);
-      resolve();
-    };
-    const timer = setTimeout(finish, 20000);
-    function onUpdated(id, info) {
-      if (id === tabId && info.status === "complete") finish();
-    }
-    chrome.tabs.onUpdated.addListener(onUpdated);
-    chrome.tabs.get(tabId).then((tab) => {
-      if (tab.status === "complete" && !tab.discarded) finish();
-    }).catch(finish);
-  });
-}
-
-async function pingTab(tabId) {
-  try {
-    await askTab(tabId, { type: "ping" });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function injectTracker(tabId) {
-  await chrome.scripting.insertCSS({ target: { tabId }, files: ["content.css"] }).catch(() => {});
-  await chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_FILES });
-}
-
-async function pixivTab() {
-  const tabs = await chrome.tabs.query({ url: ["https://www.pixiv.net/*", "https://pixiv.net/*"] });
-  let tab = tabs.find((item) => item.active && !item.discarded) || tabs.find((item) => !item.discarded);
-  if (!tab) {
-    tab = await chrome.tabs.create({ url: "https://www.pixiv.net/", active: true });
-  } else if (tab.discarded) {
-    tab = await chrome.tabs.update(tab.id, { active: true, url: "https://www.pixiv.net/" });
-  } else {
-    await chrome.tabs.update(tab.id, { active: true });
-  }
-  await waitForTabComplete(tab.id);
-  if (await pingTab(tab.id)) return tab.id;
-  try {
-    await injectTracker(tab.id);
-  } catch (error) {
-    console.error(error);
-  }
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    if (await pingTab(tab.id)) return tab.id;
-    await sleep(300);
-  }
-  await chrome.tabs.reload(tab.id);
-  await waitForTabComplete(tab.id);
-  for (let attempt = 0; attempt < 15; attempt += 1) {
-    if (await pingTab(tab.id)) return tab.id;
-    await sleep(400);
-  }
-  throw new Error("无法连接 Pixiv 页面。请打开 https://www.pixiv.net/ 并刷新后再匹配。");
-}
-
-function askTab(tabId, message) {
-  return new Promise((resolve, reject) => {
-    chrome.tabs.sendMessage(tabId, message, (response) => {
-      const err = chrome.runtime.lastError;
-      if (err) {
-        reject(new Error(err.message));
-        return;
-      }
-      if (!response?.ok) {
-        reject(new Error(response?.error || "Pixiv 页面没有响应"));
-        return;
-      }
-      resolve(response.result);
-    });
-  });
-}
-
-async function addArtistFromUser(user, folderName) {
-  await ensureRoot();
-  const folder = (folderName || user.userName || user.userId).trim();
-  let artist =
-    state.artists.find((item) => item.folder === folder) ||
-    state.artists.find((item) => item.userId && item.userId === user.userId);
-  if (!artist) {
-    artist = {
-      ...PT.DEFAULT_ARTIST(),
-      id: PT.uid(),
-      userId: user.userId,
-      userName: user.userName,
-      folder,
-      avatar: user.avatar || "",
-    };
-    state.artists.unshift(artist);
-  } else {
-    artist.userId = user.userId || artist.userId;
-    artist.userName = user.userName || artist.userName;
-    artist.avatar = user.avatar || artist.avatar;
-    artist.folder = artist.folder || folder;
-  }
-  const record = PT.normalizeRecord(state.records[artist.folder], artist);
-  record.userId = artist.userId;
-  record.userName = artist.userName;
-  record.folder = artist.folder;
-  Object.assign(record, PT.artistPrefs(artist, record));
-  state.records[artist.folder] = await writeArtistRecord(artist, record);
-  await persistLibrary();
-  log(`已跟踪 ${artist.userName}，记录文件在 ${artist.folder}/${PT.RECORD_FILE}`);
-  render();
-}
-
-async function resolveInput(text) {
-  const parsed = PT.parseUserInput(text);
-  if (!parsed) throw new Error("请输入作者主页、用户 ID 或用户名。");
-  const tabId = await pixivTab();
-  if (parsed.userId) return askTab(tabId, { type: "fetch-user", userId: parsed.userId });
-  if (parsed.artworkId) {
-    throw new Error("这是作品链接。请打开作者主页，或直接填用户 ID。");
-  }
-  const users = await askTab(tabId, { type: "search-users", nick: parsed.nick });
-  const exact = users.find((user) => user.userName === parsed.nick) || users[0];
-  if (!exact) throw new Error(`没有搜到「${parsed.nick}」。请改用用户 ID。`);
-  return exact;
-}
-
-async function updateTracking() {
-  await ensureRoot();
-  await reloadFromDisk();
+async function run(task) {
+  if (state.busy) return;
   state.busy = true;
-  render();
-  log("开始检查更新。只下载追踪范围里最新发表时间之后的作品。");
-
-  const checked = await chrome.runtime.sendMessage({
-    type: "check-update",
-    payload: {
-      artists: state.artists,
-      records: state.records,
-      settings: state.settings,
-    },
-  });
-  if (!checked?.ok) throw new Error(checked?.error || "检查失败");
-
-  const plan = checked.result.plan || [];
-  const illustIds = PT.uniqueIds(plan.flatMap((item) => item.illusts));
-  const novelIds = PT.uniqueIds(plan.flatMap((item) => item.novels));
-  for (const item of plan) {
-    const artist = state.artists.find((entry) => entry.folder === item.folder);
-    if (!artist) continue;
-    const record = PT.applyPublishTimes(state.records[item.folder] || PT.normalizeRecord(null, artist), item.published);
-    state.records[item.folder] = await writeArtistRecord(artist, item.illusts.length || item.novels.length ? PT.queuePending(record, item) : record);
-    rememberPublishTimes(item.published);
-  }
-
-  let savedWorks = [];
-  if (illustIds.length || novelIds.length) {
-    log(`准备下载 ${illustIds.length + novelIds.length} 个新作品。每保存成功一张，就写入对应作者的记录。`);
-    const assignments = plan.flatMap((item) => [
-      ...item.illusts.map((id) => ({ id, folder: item.folder, kind: "illusts" })),
-      ...item.novels.map((id) => ({ id, folder: item.folder, kind: "novels" })),
-    ]);
-    const saved = await chrome.runtime.sendMessage({
-      type: "download-plan",
-      payload: {
-        illustIds,
-        novelIds,
-        settings: state.settings,
-        artists: state.artists,
-        assignments,
-        rootName: state.root?.name || "",
-      },
-    });
-    if (!saved?.ok) throw new Error(saved?.error || "下载失败");
-    savedWorks = saved.result?.saved || [];
-  }
-
-  await commitSavedBatch(savedWorks);
-  await settleWrites();
-  await new Promise((resolve) => setTimeout(resolve, 400));
-  await settleWrites();
-
-  let pendingLeft = 0;
-  for (const item of plan) {
-    const artist = state.artists.find((entry) => entry.folder === item.folder);
-    if (!artist) continue;
-    artist.lastCheckedAt = Date.now();
-    artist.lastError = "";
-    const record = state.records[item.folder];
-    pendingLeft += (record?.illusts?.pending?.length || 0) + (record?.novels?.pending?.length || 0);
-  }
-  await persistLibrary();
-  if (!illustIds.length && !novelIds.length) {
-    log("没有比记录更新的作品。");
-  } else if (!savedWorks.length) {
-    log("下载阶段结束，但没有看到新文件保存成功。这些作品还留在记录的待重试里，下次会再试。已经删掉的旧图不会因此重新下载。");
-  } else if (pendingLeft) {
-    log(`已写入 ${savedWorks.length} 个作品。还有 ${pendingLeft} 个没保存成功，下次更新会重试。`);
-  } else {
-    log(`已写入 ${savedWorks.length} 个作品。之后删掉不喜欢的图片，记录仍会留着。`);
-  }
-  state.busy = false;
-  render();
-}
-
-async function reloadFromDisk() {
-  const restored = await PT.restoreLibrary(state.root, state.artists);
-  state.records = restored.records;
-  state.artists = restored.artists;
-  await persistCache();
-  render();
-}
-
-async function restoreOneFolder() {
-  await ensureRoot();
-  const handle = await PT.pickArtistDirectory(state.root);
-  if (await handle.isSameEntry(state.root)) {
-    throw new Error("请选择根目录下的某一个作者文件夹，不要选整个下载目录。");
-  }
-
-  let dirHandle = handle;
   try {
-    const underRoot = await state.root.getDirectoryHandle(handle.name);
-    if (!(await underRoot.isSameEntry(handle))) {
-      throw new Error(`请选择下载目录「${state.root.name}」里的作者文件夹。`);
-    }
-    dirHandle = underRoot;
+    await PT.checkBackground();
+    await task();
   } catch (error) {
-    if (error.name === "NotFoundError") {
-      throw new Error(`下载目录「${state.root.name}」里没有叫「${handle.name}」的作者文件夹。`);
+    if (error.name !== "AbortError") log(error.message, true);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function selectWork(rec) {
+  const rows = [];
+  for (const kind of PT.KINDS) {
+    const b = rec[kind];
+    const ids = PT.uniqueIds([...b.ids, ...b.pending, ...b.scope.ids, ...b.scope.exclude,
+      ...Object.keys(b.details), ...Object.keys(b.pages || {})]);
+    for (const id of ids.reverse()) {
+      const detail = b.details[id];
+      const excluded = b.scope.exclude.includes(id);
+      const saved = b.ids.includes(id);
+      const files = Object.values(detail?.files || {});
+      const pages = kind === "illusts" ? PT.pageState(b, id) : null;
+      const byPage = pages && pages.count !== 1;
+      const mark = excluded && files.length ? "待清理" : excluded ? "已排除" : saved ? "已保存" : b.pending.includes(id) ? "待下载" : "已选";
+      rows.push(`<section class="block" data-kind="${kind}" data-id="${id}">
+        <div class="inline">${workLink(kind, id)}<small>${labels[kind]} · ${mark}${pages?.partial ? " · 部分选图" : ""}</small></div>
+        <div>${esc(detail?.title)} <small>${esc(PT.publishDay(b.published[id]))}</small></div>
+        ${pages?.count ? `<small>已选 ${pages.selected.length}/${pages.count} 张 · 已存 ${pages.saved.length} 张 · 待下 ${pages.pending.length} 张</small>` : ""}
+        ${pages?.cleanup.length ? `<small class="warn">待清理 ${pages.cleanup.length} 张</small>` : ""}
+        <div class="toolbar">
+          ${byPage ? `<a href="${PT.workUrl(kind, id)}" target="_blank" rel="noopener">打开作品选图 ↗</a>` : ""}
+          ${excluded ? '<button type="button" data-choice="want">恢复选择</button>' : ""}
+          ${!excluded || files.length ? `<button type="button" class="danger" data-choice="cancel">${excluded ? "重试清理" : pages?.count > 1 ? "取消整件" : saved || files.length ? "取消跟踪并删除" : "取消跟踪"}</button>` : ""}
+        </div>
+      </section>`);
     }
-    throw error;
   }
-
-  state.busy = true;
-  render();
-  const local =
-    state.artists.find((item) => item.folder === dirHandle.name) ||
-    {};
-  const restored = await PT.restoreArtistDir(dirHandle, local, { force: true });
-  if (!restored) throw new Error(`无法从「${dirHandle.name}」恢复作者。`);
-
-  const artist = restored.artist;
-  if (!artist.id) artist.id = local.id || `${artist.userId || "folder"}:${artist.folder}`;
-  const existingIndex = state.artists.findIndex((item) => item.folder === artist.folder);
-  if (existingIndex >= 0) {
-    const existing = state.artists[existingIndex];
-    state.artists[existingIndex] = { ...existing, ...artist, id: existing.id };
-  } else {
-    state.artists.unshift(artist);
-  }
-  state.records[artist.folder] = restored.record;
-  await persistLibrary();
-  log(`已把「${artist.userName || artist.folder}」加进跟踪名单。`);
-}
-
-function escapeRegex(text) {
-  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function normalizePath(path) {
-  return String(path || "").replace(/\\/g, "/").normalize("NFC");
-}
-
-function pathHasFolder(path, folder) {
-  const parts = normalizePath(path).split("/").filter(Boolean);
-  const folderN = String(folder || "").normalize("NFC");
-  return parts.some((part) => part.normalize("NFC") === folderN);
-}
-
-async function searchDownloads(query) {
-  try {
-    return await chrome.downloads.search(query);
-  } catch {
-    return [];
-  }
-}
-
-async function findDownloadInFolder(folder, names = []) {
-  const queries = [
-    { filenameRegex: escapeRegex(folder), orderBy: ["-startTime"], limit: 1000 },
-    { filenameRegex: escapeRegex(folder), limit: 1000 },
-    { orderBy: ["-startTime"], limit: 1000 },
-  ];
-  for (const name of names) {
-    if (!name || name === PT.RECORD_FILE) continue;
-    queries.unshift({ filenameRegex: `${escapeRegex(name)}$`, limit: 100 });
-  }
-  for (const query of queries) {
-    const items = await searchDownloads(query);
-    const match =
-      items.find((item) => item.filename && item.exists !== false && pathHasFolder(item.filename, folder)) ||
-      items.find((item) => item.filename && pathHasFolder(item.filename, folder));
-    if (match) return match;
-  }
-  return null;
-}
-
-async function listArtistFileNames(folder) {
-  if (!state.root) return [];
-  try {
-    const dir = await state.root.getDirectoryHandle(folder);
-    const names = [];
-    for await (const [name, handle] of dir.entries()) {
-      if (handle.kind === "file") names.push(name);
-      if (names.length >= 40) break;
-    }
-    return names;
-  } catch {
-    return [];
-  }
-}
-
-function waitForDownload(id, timeoutMs = 8000) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      chrome.downloads.onChanged.removeListener(onChanged);
-      if (error) reject(error);
-      else resolve();
-    };
-    const timer = setTimeout(() => finish(new Error("打开文件夹超时。")), timeoutMs);
-    function onChanged(delta) {
-      if (delta.id !== id) return;
-      if (delta.state?.current === "complete") finish();
-      if (delta.state?.current === "interrupted") finish(new Error("无法创建用于打开文件夹的临时文件。"));
-    }
-    chrome.downloads.onChanged.addListener(onChanged);
-    chrome.downloads.search({ id }).then((items) => {
-      if (items[0]?.state === "complete") finish();
-    }).catch(() => {});
-  });
-}
-
-async function markerInArtistFolder(folder, marker) {
-  try {
-    const dir = await state.root.getDirectoryHandle(folder);
-    await dir.getFileHandle(marker);
-    return dir;
-  } catch {
-    return null;
-  }
-}
-
-async function revealFolderWithTempFile(folder) {
-  const rootName = state.root?.name || "";
-  const marker = "pixiv-tracker-open.txt";
-  const url = chrome.runtime.getURL("open-folder.txt");
-  const candidates = [];
-  if (rootName) candidates.push(`${rootName}/${folder}/${marker}`);
-  candidates.push(`${folder}/${marker}`);
-
-  let lastError = null;
-  for (const filename of candidates) {
-    let id = null;
-    try {
-      id = await chrome.downloads.download({
-        url,
-        filename,
-        conflictAction: "overwrite",
-        saveAs: false,
+  let selection;
+  await dialog(`作品管理 · ${rec.userName}`, rows.length ?
+    `<input type="search" id="workFilter" placeholder="筛选 ID、标题、状态">${rows.join("")}` :
+    '<p>还没有作品记录。可以先设置范围或在 Pixiv 页面上选择作品。</p>', "", () => true, () => {
+    if (!$("workFilter")) return;
+    const filter = () => {
+      const query = $("workFilter").value.toLowerCase();
+      $("modalContent").querySelectorAll(".block").forEach((row) => {
+        row.hidden = !row.textContent.toLowerCase().includes(query);
       });
-      await waitForDownload(id);
-      const dir = await markerInArtistFolder(folder, marker);
-      if (!dir) {
-        chrome.downloads.erase({ id }).catch(() => {});
-        continue;
-      }
-      await chrome.downloads.show(id);
-      try {
-        await dir.removeEntry(marker);
-      } catch {
-        // 已经打开文件夹即可
-      }
-      chrome.downloads.erase({ id }).catch(() => {});
-      return;
-    } catch (error) {
-      lastError = error;
-      if (id != null) chrome.downloads.erase({ id }).catch(() => {});
-    }
-  }
-  throw lastError || new Error(`打不开「${folder}」文件夹。请确认 Chrome 的默认下载位置和插件选择的目录一致。`);
-}
-
-async function openArtistFolder(folder) {
-  if (!folder) throw new Error("这个作者还没有文件夹名。");
-  await ensureRoot();
-  try {
-    await state.root.getDirectoryHandle(folder);
-  } catch {
-    throw new Error(`下载目录里找不到「${folder}」文件夹。`);
-  }
-  const names = await listArtistFileNames(folder);
-  const found = await findDownloadInFolder(folder, names);
-  if (found?.id) {
-    try {
-      await chrome.downloads.show(found.id);
-      return;
-    } catch {
-      // 下载记录失效时改用临时文件打开
-    }
-  }
-  await revealFolderWithTempFile(folder);
-}
-
-async function clearArtistRecord(artistId) {
-  const artist = state.artists.find((item) => item.id === artistId);
-  if (!artist) return;
-  await ensureRoot();
-  if (artist.folder) {
-    await PT.deleteFolderRecord(state.root, artist.folder);
-    delete state.records[artist.folder];
-  }
-  state.artists = state.artists.filter((item) => item.id !== artistId);
-  await persistLibrary();
-  log(`已停止跟踪 ${artist.userName || artist.folder}，记录文件已删除。图片都还在。想重新跟踪时，点「单文件夹恢复」选这个作者文件夹。`);
-  render();
-}
-
-function artistFlagOn(artist, key) {
-  if (key === "downloadNovels") return artist.downloadNovels === true;
-  return artist[key] !== false;
-}
-
-function allArtistsOn(key) {
-  return state.artists.length > 0 && state.artists.every((artist) => artistFlagOn(artist, key));
-}
-
-async function toggleAllArtists(key) {
-  const next = !allArtistsOn(key);
-  state.artists.forEach((artist) => {
-    artist[key] = next;
-    if (state.records[artist.folder]) {
-      Object.assign(state.records[artist.folder], PT.artistPrefs(artist));
-    }
+    };
+    $("workFilter").oninput = filter;
+    const actions = $("modalContent").querySelectorAll("[data-choice]");
+    actions.forEach((btn) => {
+      btn.onclick = async () => {
+        const { kind, id } = btn.closest("section").dataset;
+        const choice = btn.dataset.choice;
+        const count = Object.keys(rec[kind].details[id]?.files || {}).length;
+        if (choice === "cancel" && count > 1 && !confirm(`取消整件 #${id} 并删除 ${count} 个受管文件？`)) return;
+        selection = { kind, id, choice };
+        $("modal").close();
+      };
+    });
   });
-  await persistLibrary();
-  render();
+  return selection;
 }
 
-function readSettingsFromForm() {
-  state.settings.firstSyncLimit = Number($("firstSyncLimit").value) || 0;
+async function workManager(rec) {
+  const selection = await selectWork(rec);
+  if (!selection) return;
+  const { id, kind, choice } = selection;
+  const result = await PT.request("work", { uid: rec.userId, id, kind, choice, revision: rec.revision });
+  if (result?.unmanaged) return log("已取消，旧文件尚未接管，请选择对应作品库。", true);
+  log(`#${id} ${choice === "cancel" ? "已取消跟踪" : "已恢复选择"}。`);
 }
 
-async function consumePendingTracks() {
-  const data = await chrome.storage.local.get("job");
-  const pending = data.job?.pendingTracks || [];
-  if (!pending.length || !state.root) return;
-  for (const user of pending) {
-    try {
-      await addArtistFromUser(user);
-    } catch (error) {
-      log(error.message);
+async function openFolder(rec) {
+  if (state.location) return locateLibrary(rec);
+  for (const kind of PT.KINDS) {
+    for (const detail of Object.values(rec[kind].details).reverse()) {
+      const file = Object.values(detail.files).find((f) => f.complete);
+      if (!file) continue;
+      const [item] = await chrome.downloads.search({ id: file.downloadId });
+      if (item?.exists && item.byExtensionId === chrome.runtime.id && item.filename.replaceAll("\\", "/") === file.absolute) {
+        chrome.downloads.show(file.downloadId);
+        return;
+      }
     }
   }
-  await PT.saveJob({ ...(data.job || {}), pendingTracks: [] });
+  chrome.downloads.showDefaultFolder();
+  log("没有可定位的本机下载记录，已打开默认下载目录。");
 }
 
-async function consumePendingStarts() {
-  const data = await chrome.storage.local.get("job");
-  const pending = data.job?.pendingStarts || [];
-  if (!pending.length || !state.root) return;
-  for (const item of pending) {
-    try {
-      await trackFromWork(item.user, item.work);
-    } catch (error) {
-      log(error.message);
+async function clearArtist(rec) {
+  const files = PT.trackedFiles(rec).reduce((sum, item) => sum + item.count, 0);
+  if (!await dialog("取消作者跟踪", `<p>取消跟踪「${esc(rec.userName)}」，并删除 ${files} 个受管文件及该作者的订阅记录。此操作不可撤销。</p>
+    <p class="hint">如需暂时停止下载，请取消作者旁的勾选。</p>`, "取消跟踪并删除")) return;
+  const result = await PT.request("unfollow", { uid: rec.userId, revision: rec.revision });
+  log(result?.unmanaged ? "已取消，未接管的旧文件未删除。" : "已取消作者跟踪。", !!result?.unmanaged);
+}
+
+async function editSettings() {
+  let action;
+  const limit = await dialog("下载设置", `
+    <section class="stack">
+      <h3>本地作品库</h3>
+      <code>${esc(libraryLabel())}</code>
+      <p class="hint">${esc(libraryHint())}</p>
+      <div class="toolbar">
+        <button type="button" data-library="choose">${state.location ? "更换作品库" : "选择作品库"}</button>
+        <button type="button" data-library="locate">定位目录</button>
+        ${state.location ? '<button type="button" data-library="reload">重新授权 / 载入</button><button type="button" data-library="default">切回默认目录</button>' : ""}
+      </div>
+    </section>
+    <label>首次跟新作，每类取最近多少件
+    <input type="number" min="0" max="500" id="firstSyncLimit" required value="${state.settings.firstSyncLimit}"></label>
+    <p class="hint">0 表示全部。已固定的起点和自选范围不受影响。</p>
+    <div class="block"><h3>统一文件名</h3><code>画师名_UID_123/2025-04-09_illust_987_画师名_uid_123_p000of3_b20260101083000.jpg</code>
+    <p class="hint">发布日期、类型、作品 ID、作者名和 UID、页码及总页数、批次。</p></div>`,
+    "保存", () => Number($("firstSyncLimit").value), () => {
+      document.querySelectorAll("[data-library]").forEach((button) => {
+        button.onclick = () => { action = button.dataset.library; $("modal").close(); };
+      });
+    });
+  if (action === "choose") return selectLibrary();
+  if (action === "locate") return locateLibrary();
+  if (action === "reload") return reloadLibrary();
+  if (action === "default") {
+    if (await dialog("切回默认目录", "<p>恢复本机默认目录原有的订阅。当前作品库及其文件会保留。</p>", "切换")) {
+      await PT.exclusive(PT.useDefaultLibrary);
+      await loadPanel();
     }
+    return;
   }
-  await PT.saveJob({ ...(data.job || {}), pendingStarts: [] });
+  if (limit !== null) await PT.exclusive(() => PT.commitChanges({ settings: { firstSyncLimit: limit } }));
 }
 
-async function init() {
-  const cached = await PT.loadState();
-  state.artists = cached.artists;
-  state.records = cached.records;
-  state.settings = cached.settings;
-  state.rootLabel = cached.rootLabel;
-  render();
+$("settingsToggle").onclick = () => run(editSettings);
+$("chooseLibrary").onclick = () => run(selectLibrary);
+$("locateLibrary").onclick = () => run(() => locateLibrary());
+$("reloadLibrary").onclick = () => run(reloadLibrary);
+$("helpOpen").onclick = () => run(() => dialog("使用说明", `
+  <p>登录 Pixiv 后，在设置中选择作品库。迁移时复制整库及索引，新设备重新选择这个目录即可。</p>
+  <p>移到卡片上，点击标题旁的加号自选、旗帜设起点、减号排除。作者名旁的小人图标可订阅作者。</p>
+  <p>打开 Pixiv 作品详情，点图片旁的「跟踪第 N 张」，或用「选图」批量选择。第 1 张对应文件的 p000。保存后会删除取消选择的受管图片，下次更新只下载勾选且未保存的图片。</p>
+  <p>点已选作品的删除图标会立即取消跟踪并删除所有受管页，后续不再下载。取消作者或缩小范围时会先确认。取消勾选仅暂停更新。</p>
+  <p>一键更新按范围下载，失败页留待重试。导出 JSON 可备份订阅，换设备时请一并复制作品库。</p>`, ""));
+$("updateBtn").onclick = () => run(async () => {
   try {
-    const handle = await PT.loadRootHandle();
-    if (handle) await connectRoot(handle, false);
-    await consumePendingTracks();
-    await consumePendingStarts();
-    await applyDownloadDefaults();
-    refreshRemoteAvatars().catch((error) => log(error.message));
-  } catch (error) {
-    log(error.message);
+    await PT.request("update");
+  } finally {
+    if (inProgress()) await PT.request("status");
   }
-}
-
-async function applyDownloadDefaults() {
-  const data = await chrome.storage.local.get("downloadDefaultsV2");
-  let changed = false;
-  state.artists.forEach((artist) => {
-    const prefs = PT.artistPrefs(artist);
-    if (artist.enabled !== prefs.enabled) {
-      artist.enabled = prefs.enabled;
-      changed = true;
-    }
-    if (artist.downloadIllusts !== prefs.downloadIllusts) {
-      artist.downloadIllusts = prefs.downloadIllusts;
-      changed = true;
-    }
-    if (typeof artist.downloadNovels !== "boolean") {
-      artist.downloadNovels = data.downloadDefaultsV2 ? prefs.downloadNovels : false;
-      changed = true;
-    }
+});
+$("stopBtn").onclick = () => PT.request("stop").then(() => log("正在暂停，保留未完成的任务。")).catch((e) => log(e.message, true));
+$("export").onclick = exportLibrary;
+$("import").onclick = () => $("backup").click();
+$("backup").onchange = (event) => {
+  const file = event.target.files[0];
+  if (file) run(() => importLibrary(file));
+  event.target.value = "";
+};
+$("rescanBtn").onclick = () => run(() => pickFolder(true));
+$("restoreOneBtn").onclick = () => run(() => pickFolder(false));
+$("addForm").onsubmit = (event) => {
+  event.preventDefault();
+  run(async () => {
+    const parsed = PT.parseUserInput($("addInput").value);
+    if (!parsed) throw new Error("请填 UID、Pixiv 链接或 PID:作品编号。不能按昵称确定作者。");
+    const result = await PT.request("subscribe", parsed.userId ? { uid: parsed.userId } : parsed);
+    $("addInput").value = "";
+    log(`已添加 ${result.name} · ${parsed.id ? "作品 #" + parsed.id : "UID " + result.uid}`);
   });
-  if (!data.downloadDefaultsV2) {
-    await chrome.storage.local.set({ downloadDefaultsV2: true });
-    changed = true;
-  }
-  if (!changed) return;
-  if (state.root) await persistLibrary();
-  else await PT.saveArtists(state.artists);
-  render();
+};
+$("filterInput").oninput = render;
+for (const [id, flag] of bulkActions) {
+  $(id).onclick = () => run(() => PT.exclusive(async () => {
+    const filtered = filteredArtists();
+    const next = !filtered.every((a) => a[flag]);
+    const records = await PT.readLibrary();
+    const patch = {};
+    for (const rec of filtered) {
+      if (records[rec.userId]) patch["artist:" + rec.userId] = { ...records[rec.userId], [flag]: next, revision: crypto.randomUUID() };
+    }
+    await PT.commitChanges(patch);
+  }));
 }
-
-async function refreshRemoteAvatars() {
-  const pending = state.artists.filter((artist) => String(artist.avatar || "").startsWith("http"));
-  if (!pending.length) return;
-  const tabs = await chrome.tabs.query({ url: "https://www.pixiv.net/*" });
-  if (!tabs[0]) return;
-  let changed = false;
-  for (const artist of pending) {
-    try {
-      const dataUrl = await askTab(tabs[0].id, { type: "avatar-data", url: artist.avatar });
-      if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
-        artist.avatar = dataUrl;
-        changed = true;
-      }
-    } catch {
-      artist.avatar = PT.normalizeAvatar(artist.avatar);
-    }
-  }
-  if (changed) {
-    await persistLibrary();
-    render();
-  }
-}
-
-$("settingsToggle").addEventListener("click", () => $("settings").classList.toggle("hidden"));
-$("helpOpen").addEventListener("click", openHelp);
-$("helpOpenSettings").addEventListener("click", openHelp);
-$("helpClose").addEventListener("click", closeHelp);
-$("rematchCancel").addEventListener("click", closeRematch);
-$("rematchModal").addEventListener("click", (event) => {
-  if (event.target.id === "rematchModal") closeRematch();
-});
-$("rematchForm").addEventListener("submit", (event) => {
-  event.preventDefault();
-  submitRematch().catch((error) => log(error.message));
-});
-$("helpModal").addEventListener("click", (event) => {
-  if (event.target.id === "helpModal") closeHelp();
-});
-$("pickRoot").addEventListener("click", async () => {
-  try {
-    const handle = await PT.pickRootDirectory();
-    await connectRoot(handle);
-  } catch (error) {
-    if (error.name !== "AbortError") log(error.message);
-  }
-});
-$("restoreOneBtn").addEventListener("click", async () => {
-  try {
-    await restoreOneFolder();
-  } catch (error) {
-    if (error.name !== "AbortError") log(error.message);
-  } finally {
-    state.busy = false;
-    render();
-  }
-});
-$("rescanBtn").addEventListener("click", async () => {
-  try {
-    await ensureRoot();
-    await connectRoot(state.root);
-  } catch (error) {
-    log(error.message);
-  }
-});
-$("matchBtn").addEventListener("click", async () => {
-  try {
-    await ensureRoot();
-    const pending = state.artists.filter((artist) => artist.enabled && !artist.userId);
-    if (!pending.length) {
-      log("所有作者都已经有用户 ID。");
-      return;
-    }
-    state.busy = true;
-    render();
-    for (const artist of pending) {
-      try {
-        const user = await resolveInput(artist.folder || artist.userName);
-        await addArtistFromUser(user, artist.folder);
-      } catch (error) {
-        log(`${artist.folder}：${error.message}`);
-      }
-    }
-  } catch (error) {
-    log(error.message);
-  } finally {
-    state.busy = false;
-    render();
-  }
-});
-$("updateBtn").addEventListener("click", async () => {
-  try {
-    readSettingsFromForm();
-    await persistCache();
-    await updateTracking();
-  } catch (error) {
-    state.busy = false;
-    log(error.message);
-    render();
-  }
-});
-$("addForm").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const input = $("addInput");
-  try {
-    readSettingsFromForm();
-    const user = await resolveInput(input.value);
-    await addArtistFromUser(user);
-    input.value = "";
-  } catch (error) {
-    log(error.message);
-  }
-});
-$("filterInput").addEventListener("input", (event) => {
-  state.filter = event.target.value;
-  render();
-});
-$("selectAll").addEventListener("click", () => toggleAllArtists("enabled"));
-$("selectIllusts").addEventListener("click", () => toggleAllArtists("downloadIllusts"));
-$("selectNovels").addEventListener("click", () => toggleAllArtists("downloadNovels"));
-$("settings").addEventListener("change", async () => {
-  readSettingsFromForm();
-  await PT.saveSettings(state.settings);
-});
-$("list").addEventListener("click", async (event) => {
+$("list").onchange = (event) => {
+  const { checked, dataset } = event.target;
+  const rec = state.records[event.target.closest("article").dataset.uid];
+  run(() => PT.saveEdit(rec, (current) => ({ ...current, [dataset.flag]: checked })));
+};
+$("list").onclick = (event) => {
   const button = event.target.closest("button");
   if (!button) return;
-  if (button.dataset.rematch) {
-    openRematch(button.dataset.rematch);
-    return;
-  }
-  if (button.dataset.folder) {
-    let folder = button.dataset.folder;
-    try {
-      folder = decodeURIComponent(folder);
-    } catch {
-      // 文件夹名本身就能用
+  const rec = state.records[button.closest("article").dataset.uid];
+  const actions = {
+    scope: editScopes, works: workManager, clear: clearArtist,
+    rebuild: (artist) => pickFolder(false, artist.userId), folder: openFolder,
+  };
+  run(() => actions[button.dataset.action](rec));
+};
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  let redraw = false;
+  for (const [key, change] of Object.entries(changes)) {
+    if (key === "progress") {
+      const active = inProgress();
+      state.progress = change.newValue;
+      if (active !== inProgress()) redraw = true;
+    } else if (key === "libraryLocation") {
+      state.location = change.newValue;
+      state.disconnected = false;
+      redraw = true;
+    } else if (key === "settings") {
+      state.settings = { ...PT.DEFAULT_SETTINGS, ...change.newValue };
+    } else if (key.startsWith("artist:")) {
+      if (change.newValue) state.records[key.slice(7)] = PT.normalizeRecord(change.newValue);
+      else delete state.records[key.slice(7)];
+      redraw = true;
     }
-    openArtistFolder(folder).catch((error) => log(error.message));
-    return;
   }
-  if (button.dataset.open) {
-    chrome.tabs.create({ url: `https://www.pixiv.net/users/${button.dataset.open}` });
-    return;
-  }
-  if (button.dataset.clear) {
-    clearArtistRecord(button.dataset.clear).catch((error) => log(error.message));
-    return;
-  }
-  if (button.dataset.match) {
-    const artist = state.artists.find((item) => item.id === button.dataset.match);
-    if (!artist) return;
+  if (redraw) render();
+  else renderProgress();
+});
+
+async function loadPanel() {
+  const { settings, progress, libraryLocation } = await chrome.storage.local.get(["settings", "progress", "libraryLocation"]);
+  state.location = libraryLocation || null;
+  state.settings = { ...PT.DEFAULT_SETTINGS, ...settings };
+  state.progress = progress;
+  state.records = await PT.readLibrary();
+}
+
+run(async () => {
+  await PT.request("status");
+  await loadPanel();
+  if (state.location && !inProgress()) {
     try {
-      const user = await resolveInput(artist.userId || artist.userName || artist.folder);
-      await addArtistFromUser(user, artist.folder);
+      await PT.exclusive(() => PT.openLibrary({ refresh: true }));
     } catch (error) {
-      log(error.message);
+      state.disconnected = true;
+      $("library").open = true;
+      log(error.message, true);
     }
   }
 });
-$("list").addEventListener("change", async (event) => {
-  const input = event.target;
-  const artistId = input.dataset.enable || input.dataset.illust || input.dataset.novel;
-  if (!artistId) return;
-  const artist = state.artists.find((item) => item.id === artistId);
-  if (!artist) return;
-  if (input.dataset.enable) artist.enabled = input.checked;
-  if (input.dataset.illust) artist.downloadIllusts = input.checked;
-  if (input.dataset.novel) artist.downloadNovels = input.checked;
-  if (state.records[artist.folder]) {
-    Object.assign(state.records[artist.folder], PT.artistPrefs(artist));
-  }
-  await persistLibrary();
-  render();
-});
-
-const publishLookup = { illusts: {}, novels: {} };
-
-function rememberPublishTimes(published) {
-  Object.assign(publishLookup.illusts, published?.illusts || {});
-  Object.assign(publishLookup.novels, published?.novels || {});
-}
-
-const writeQueues = new Map();
-
-function enqueueWrite(folder, task) {
-  const prev = writeQueues.get(folder) || Promise.resolve();
-  const next = prev.then(task).catch((error) => log(error.message));
-  writeQueues.set(folder, next);
-  return next;
-}
-
-async function settleWrites() {
-  await Promise.all([...writeQueues.values()]);
-}
-
-async function commitSavedWork(detail) {
-  if (!state.root || !detail?.id || !detail.folder) return;
-  const artist = state.artists.find((entry) => entry.folder === detail.folder);
-  if (!artist) return;
-  const kind = detail.kind === "novels" ? "novels" : "illusts";
-  const current = state.records[detail.folder] || PT.normalizeRecord(null, artist);
-  const time = publishLookup[kind]?.[String(detail.id)];
-  if (current[kind].ids.includes(String(detail.id)) && (!time || current[kind].published?.[detail.id] === time)) return;
-  const record = PT.commitSaved(current, kind, [detail.id], time ? { [detail.id]: time } : {});
-  state.records[detail.folder] = await writeArtistRecord(artist, record);
-  log(`已记录 ${detail.folder} / ${detail.id}`);
-}
-
-function commitSavedBatch(list) {
-  return Promise.all((list || []).map((detail) => enqueueWrite(detail.folder, () => commitSavedWork(detail))));
-}
-
-chrome.runtime.onMessage.addListener((message) => {
-  if (message.type === "job-log") log(message.detail);
-  if (message.type === "ppd-tick") return;
-  if (message.type === "file-saved") {
-    enqueueWrite(message.detail?.folder, () => commitSavedWork(message.detail));
-  }
-  if (message.type === "track-user" && state.root) {
-    addArtistFromUser(message.user).catch((error) => log(error.message));
-  }
-  if (message.type === "track-from-work" && state.root) {
-    trackFromWork(message.user, message.work).catch((error) => log(error.message));
-  }
-});
-
-init();

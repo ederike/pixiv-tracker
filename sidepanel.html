@@ -7,80 +7,82 @@
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
-    <header>
-      <div>
-        <h1>Pixiv 跟踪</h1>
-        <p id="subtitle">和 Powerful Pixiv Downloader 一起使用</p>
-      </div>
-      <div class="header-actions">
-        <button id="helpOpen" type="button">说明</button>
-        <button id="settingsToggle" type="button" title="设置">设置</button>
-      </div>
+    <header class="topline">
+      <img src="icons/icon48.png" alt="" width="30" height="30" />
+      <h1>Pixiv 跟踪</h1>
+      <button id="settingsToggle" class="quiet">设置</button>
+      <button id="helpOpen" class="quiet">说明</button>
     </header>
-
-    <section class="root-bar">
-      <div>
-        <strong id="rootLabel">还没有选择下载目录</strong>
-        <span id="rootHint">记录文件写在每个作者文件夹里，换电脑复制文件夹即可</span>
-      </div>
-      <button id="pickRoot" type="button">选择目录</button>
-    </section>
-
-    <section class="actions">
-      <button id="updateBtn" class="primary" type="button">更新跟踪</button>
-      <button id="restoreOneBtn" type="button" title="只把选中的一个作者文件夹加回名单">单文件夹恢复</button>
-      <button id="rescanBtn" type="button">从文件夹恢复</button>
-      <button id="matchBtn" type="button">匹配未填 ID</button>
-    </section>
-
-    <section id="settings" class="settings hidden">
-      <label>没有记录文件的新作者，首次只取最新
-        <input id="firstSyncLimit" type="number" min="0" max="500" value="15" />
-        个
-      </label>
-      <button id="helpOpenSettings" type="button">说明</button>
-      <p class="hint">更新时会自动改好 PPD 的「每个作者一个文件夹」。点「说明」只看插件改不了的那几步。</p>
-    </section>
-
-    <div id="rematchModal" class="modal hidden">
-      <form id="rematchForm" class="modal-card">
-        <h2 id="rematchTitle">更新匹配</h2>
-        <p class="hint">粘贴正确作者的 Pixiv 主页链接。文件夹名称不会改变。</p>
-        <input id="rematchInput" type="text" placeholder="https://www.pixiv.net/users/123456" />
-        <div class="row">
-          <button id="rematchCancel" type="button">取消</button>
-          <button type="submit">确定</button>
+    <main>
+      <section class="overview" aria-label="订阅总览">
+        <div id="stats"></div>
+        <div id="imageStats" class="hint" aria-label="图片统计"></div>
+        <div class="inline">
+          <button id="updateBtn" class="primary">一键更新跟踪</button>
+          <button id="stopBtn" hidden>暂停</button>
         </div>
+        <div id="progressLabel" class="hint" role="status"></div>
+        <progress id="progress" max="1" value="0" aria-label="本轮更新进度" hidden></progress>
+        <div id="imageLabel" class="hint" hidden></div>
+        <progress id="imageProgress" max="1" value="0" aria-label="本轮图片保存进度" hidden></progress>
+        <details id="issues" hidden><summary class="warn">查看异常</summary><pre id="errors"></pre></details>
+      </section>
+      <details id="library">
+        <summary>作品库 · <span id="rootLabel"></span></summary>
+        <p class="hint" id="rootHint"></p>
+        <div class="toolbar">
+          <button id="chooseLibrary">选择作品库</button>
+          <button id="locateLibrary">定位目录</button>
+          <button id="reloadLibrary" hidden>重新授权</button>
+        </div>
+        <p class="hint">迁移与恢复</p>
+        <div class="toolbar">
+          <button id="export">导出备份</button>
+          <button id="import">导入备份</button>
+          <input id="backup" type="file" accept=".json" hidden>
+          <button id="rescanBtn">恢复根目录</button>
+          <button id="restoreOneBtn">恢复单个</button>
+        </div>
+      </details>
+      <form id="addForm" class="inline">
+        <input id="addInput" type="text" placeholder="作者 UID、主页或作品链接" aria-label="添加作者或作品" required autocomplete="off" />
+        <button type="submit">＋ 添加</button>
       </form>
-    </div>
-
-    <div id="helpModal" class="modal hidden">
-      <div class="modal-card">
-        <h2>使用说明</h2>
-        <textarea id="helpText" readonly></textarea>
-        <button id="helpClose" type="button">知道了</button>
-      </div>
-    </div>
-
-    <form id="addForm" class="add-form">
-      <input id="addInput" type="text" placeholder="作者主页、用户 ID，或用户名" autocomplete="off" />
-      <button type="submit">添加</button>
-    </form>
-
-    <input id="filterInput" type="search" placeholder="筛选跟踪名单" />
-    <div class="select-actions">
-      <button id="selectAll" type="button">全选</button>
-      <button id="selectIllusts" type="button">全选图片</button>
-      <button id="selectNovels" type="button">全选小说</button>
-    </div>
-    <div id="list" class="list"></div>
-    <pre id="log" class="log"></pre>
-
+      <details id="activity">
+        <summary><span id="status" role="status">作品链接只添加该作品，作者主页默认跟新作</span></summary>
+        <pre id="log"></pre>
+      </details>
+      <section aria-label="作者名单">
+        <div class="inline heading"><h2>跟踪名单</h2><span id="counts" class="hint"></span></div>
+        <input id="filterInput" type="search" placeholder="搜索作者或 UID" aria-label="筛选跟踪名单" />
+        <div class="toolbar select-actions">
+          <button id="selectAll">全选</button>
+          <button id="selectIllusts">全选图片</button>
+          <button id="selectNovels">全选小说</button>
+        </div>
+        <div id="list"></div>
+      </section>
+    </main>
+    <dialog id="modal" aria-labelledby="modalTitle">
+      <form id="modalForm">
+        <h2 id="modalTitle"></h2>
+        <div id="modalContent"></div>
+        <p id="modalError" class="warn" role="alert"></p>
+        <footer>
+          <button id="cancel" type="button">取消</button>
+          <button id="confirm" type="submit" class="primary">保存</button>
+        </footer>
+      </form>
+    </dialog>
     <script src="lib/constants.js"></script>
     <script src="lib/ids.js"></script>
     <script src="lib/records.js"></script>
     <script src="lib/storage.js"></script>
+    <script src="lib/library.js"></script>
     <script src="lib/fs.js"></script>
+    <script src="lib/matching.js"></script>
+    <script src="lib/panel-helpers.js"></script>
+    <script src="lib/panel-editors.js"></script>
     <script src="sidepanel.js"></script>
   </body>
 </html>

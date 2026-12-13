@@ -1,282 +1,259 @@
-importScripts(
-  "lib/constants.js",
-  "lib/ids.js",
-  "lib/records.js",
-  "lib/storage.js"
-);
+importScripts("lib/constants.js", "lib/ids.js", "lib/records.js", "lib/storage.js", "lib/library.js", "lib/pixiv.js", "lib/downloads.js");
 
-const JOB_TAB_KEY = "jobTabId";
-const PPD_EXTENSION_ID = "dkndmhgdcmjdmkdonmbgjpijejdcilfh";
+chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.error);
+let running = false;
+let stopping = false;
 
-let watch = null;
-
-chrome.downloads.onChanged.addListener((delta) => {
-  if (!watch || delta.state?.current !== "complete") return;
-  chrome.downloads.search({ id: delta.id }).then((items) => {
-    if (items[0]) noteDownload(items[0]);
-  }).catch(() => {});
-});
-
-function enableSidePanel() {
-  if (!chrome.sidePanel?.setPanelBehavior) return;
-  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch((error) => {
-    console.error(error);
-  });
+function pageInfo(rec, meta) {
+  const { id, count, uid } = meta;
+  const detail = rec?.illusts.details[id];
+  return { ...PT.pageState(rec?.illusts, id, count), uid, id, revision: rec?.revision || "",
+    title: meta.title || detail?.title || "", userName: meta.userName || rec?.userName || "",
+    thumbs: meta.thumbs || [], managed: Object.keys(detail?.files || {}).map(Number) };
 }
 
-enableSidePanel();
-
-chrome.runtime.onInstalled.addListener(enableSidePanel);
-chrome.runtime.onStartup.addListener(enableSidePanel);
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.type === "ppd-tick" || message.type === "track-user" || message.type === "track-from-work") {
-    chrome.runtime.sendMessage(message).catch(() => {});
-    if (message.type === "track-user") queueTrack(message.user);
-    if (message.type === "track-from-work") queueTrackStart(message);
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (message.type === "check-update") {
-    checkUpdate(message.payload)
-      .then((result) => sendResponse({ ok: true, result }))
-      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
-    return true;
-  }
-  if (message.type === "download-plan") {
-    downloadPlan(message.payload)
-      .then((result) => sendResponse({ ok: true, result }))
-      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
-    return true;
-  }
-  return false;
-});
-
-function candidateIds(allIds, bucket, limit) {
-  const recorded = new Set(bucket.ids || []);
-  const fresh = (allIds || []).filter((id) => !recorded.has(id));
-  if (bucket.trackFromId) {
-    const floor = PT.idNum(bucket.trackFromId);
-    return fresh.filter((id) => PT.idNum(id) >= floor);
-  }
-  if (bucket.latestId) return fresh.filter((id) => PT.newerThan(id, bucket.latestId));
-  return fresh.slice(0, limit);
-}
-
-async function queueTrack(user) {
-  const state = await PT.loadState();
-  const pending = state.job.pendingTracks || [];
-  if (pending.some((item) => item.userId === user.userId)) return;
-  pending.push(user);
-  await PT.saveJob({ ...state.job, pendingTracks: pending });
-}
-
-async function queueTrackStart(message) {
-  const state = await PT.loadState();
-  const pendingStarts = state.job.pendingStarts || [];
-  pendingStarts.push({ user: message.user, work: message.work });
-  await PT.saveJob({ ...state.job, pendingStarts });
-}
-
-function emit(type, detail) {
-  chrome.runtime.sendMessage({ type, detail }).catch(() => {});
-}
-
-async function checkUpdate(payload) {
-  const artists = (payload.artists || []).filter((artist) => artist.enabled && artist.userId && artist.folder);
-  const records = payload.records || {};
-  const settings = { ...PT.DEFAULT_SETTINGS, ...(payload.settings || {}) };
-  if (!artists.length) throw new Error("没有可更新的作者。请先填好用户 ID，并勾选要跟踪的人。");
-
-  emit("job-log", "正在打开 Pixiv…");
-  const tabId = await openFreshTab(PT.PIXIV_HOME);
-  await pingTab(tabId);
-
-  const plan = [];
-  for (const artist of artists) {
-    emit("job-log", `检查 ${artist.userName || artist.folder}…`);
-    const works = await callTab(tabId, { type: "fetch-works", userId: artist.userId });
-    const record = records[artist.folder] || PT.normalizeRecord(null, artist);
-    const missingIllusts = record.illusts.ids.filter((id) => !record.illusts.published?.[id]);
-    const missingNovels = record.novels.ids.filter((id) => !record.novels.published?.[id]);
-    const limit = Math.max(Number(settings.firstSyncLimit) || 15, 1);
-    const candidateIllusts = candidateIds(works.illusts, record.illusts, limit);
-    const candidateNovels = candidateIds(works.novels, record.novels, limit);
-    const published = await callTab(tabId, {
-      type: "fetch-publish",
-      userId: artist.userId,
-      illustIds: PT.uniqueIds([...missingIllusts, ...candidateIllusts]),
-      novelIds: PT.uniqueIds([...missingNovels, ...candidateNovels]),
-    });
-    works.publish = published;
-    const fresh = PT.filterNewWorks(works, record, {
-      ...settings,
-      downloadIllusts: artist.downloadIllusts !== false,
-      downloadNovels: artist.downloadNovels === true,
-    });
-    plan.push({
-      folder: artist.folder,
-      userId: artist.userId,
-      userName: artist.userName,
-      illusts: fresh.illusts,
-      novels: fresh.novels,
-      published,
-    });
-    emit("job-log", `${artist.userName || artist.folder}：新插画 ${fresh.illusts.length}，新小说 ${fresh.novels.length}`);
-  }
-  return { plan };
-}
-
-function beginWatch(assignments) {
-  watch = { ids: {}, saved: {}, startedAt: Date.now() - 5000 };
-  for (const item of assignments || []) {
-    if (!item?.id || !item.folder) continue;
-    watch.ids[String(item.id)] = {
-      folder: item.folder,
-      kind: item.kind === "novels" ? "novels" : "illusts",
-    };
-  }
-}
-
-function savedList() {
-  if (!watch) return [];
-  return Object.entries(watch.saved).map(([id, info]) => ({ id, ...info }));
-}
-
-function noteDownload(item) {
-  if (!watch || !item || item.state !== "complete") return;
-  const started = item.startTime ? Date.parse(item.startTime) : 0;
-  if (started && started < watch.startedAt) return;
-  const owner = `${item.byExtensionId || ""} ${item.byExtensionName || ""}`;
-  if (owner.trim() && !owner.includes(PPD_EXTENSION_ID) && !/pixiv/i.test(owner)) return;
-  const filename = item.filename || item.url || "";
-  const id = matchWatchedId(filename, watch.ids);
-  if (!id || watch.saved[id]) return;
-  watch.saved[id] = watch.ids[id];
-  emit("file-saved", { id, ...watch.ids[id], filename });
-}
-
-function matchWatchedId(filename, ids) {
-  const base = String(filename).split(/[/\\]/).pop() || "";
-  const extracted = PT.extractWorkId(base);
-  if (extracted && ids[extracted]) return extracted;
-  for (const id of Object.keys(ids)) {
-    const pattern = new RegExp(`(?:^|\\D)${id}(?:\\D|$)`);
-    if (pattern.test(base)) return id;
-  }
-  return "";
-}
-
-async function collectFinished() {
-  if (!watch) return;
-  const items = await chrome.downloads.search({
-    state: "complete",
-    limit: 200,
-    orderBy: ["-startTime"],
-  });
-  items.forEach(noteDownload);
-}
-
-async function downloadPlan(payload) {
-  const settings = { ...PT.DEFAULT_SETTINGS, ...(payload.settings || {}) };
-  const illustIds = PT.uniqueIds(payload.illustIds || []);
-  const novelIds = PT.uniqueIds(payload.novelIds || []);
-  if (!illustIds.length && !novelIds.length) return { downloaded: false, saved: [] };
-
-  beginWatch(payload.assignments);
-  const artists = payload.artists || [];
-  const rootName = payload.rootName || "";
-  try {
-  if (illustIds.length) {
-    emit("job-log", `交给 PPD 下载 ${illustIds.length} 个插画/漫画…`);
-    const tabId = await openFreshTab(PT.PIXIV_HOME);
-    await pingTab(tabId);
-    const preset = await callTab(tabId, { type: "apply-ppd", artists, rootName });
-    emit("job-log", `保存到 ${preset.naming}`);
-    await callTab(tabId, { type: "crawl-ids", kind: "illusts", ids: illustIds, artists, rootName });
-    await callTab(tabId, { type: "wait-ppd", timeoutMs: settings.ppdWaitMs });
-    await collectFinished();
-    emit("job-log", "插画下载阶段结束。");
-  }
-
-  if (novelIds.length) {
-    emit("job-log", `交给 PPD 下载 ${novelIds.length} 篇小说…`);
-    const tabId = await openFreshTab(PT.PIXIV_NOVEL_HOME);
-    await pingTab(tabId);
-    if (!illustIds.length) {
-      const preset = await callTab(tabId, { type: "apply-ppd", artists, rootName });
-      emit("job-log", `保存到 ${preset.naming}`);
-    }
-    await callTab(tabId, { type: "crawl-ids", kind: "novels", ids: novelIds, artists, rootName });
-    await callTab(tabId, { type: "wait-ppd", timeoutMs: settings.ppdWaitMs });
-    await collectFinished();
-    emit("job-log", "小说下载阶段结束。");
-  }
-  return { downloaded: true, saved: savedList() };
-  } finally {
-    watch = null;
-  }
-}
-
-async function openFreshTab(url) {
-  const stored = await chrome.storage.session.get(JOB_TAB_KEY).catch(() => ({}));
-  const previousId = stored[JOB_TAB_KEY];
-  const tab = await chrome.tabs.create({ url, active: true });
-  await chrome.storage.session.set({ [JOB_TAB_KEY]: tab.id }).catch(() => {});
-  await waitComplete(tab.id);
-  if (previousId && previousId !== tab.id) {
-    chrome.tabs.remove(previousId).catch(() => {});
-  }
-  return tab.id;
-}
-
-function waitComplete(tabId) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      chrome.tabs.onUpdated.removeListener(onUpdated);
-      resolve();
-    }, 20000);
-    function onUpdated(id, info) {
-      if (id === tabId && info.status === "complete") {
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(onUpdated);
-        setTimeout(resolve, 1200);
-      }
-    }
-    chrome.tabs.onUpdated.addListener(onUpdated);
-  });
-}
-
-async function pingTab(tabId) {
-  let lastError = null;
-  for (let i = 0; i < 20; i += 1) {
+async function pageAction({ action, id, uid, count, selected, revision, confirmed }) {
+  const edit = action === "pages";
+  if (!PT.isId(id) || (uid && !PT.isId(uid)) || (edit && !uid)) throw new Error("作品或作者编号无效。");
+  let rec = uid && await PT.readArtist(uid);
+  const localCount = PT.pageState(rec?.illusts, id).count;
+  let meta;
+  if (!edit || !localCount) {
     try {
-      const res = await callTab(tabId, { type: "ping" });
-      if (!res.ppd && i > 8) {
-        throw new Error("这个 Pixiv 标签页里没有 Powerful Pixiv Downloader。请安装它，然后刷新该页面。");
-      }
-      if (res.ppd) return res;
+      meta = await PT.pageMetadata(id, !edit);
     } catch (error) {
-      lastError = error;
+      if (!localCount) throw error;
     }
-    await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  throw lastError || new Error("无法连接 Pixiv 页面。");
+  meta ||= { uid, id, count: localCount };
+  if (uid && meta.uid !== uid) throw new Error("作品不属于该作者，请核对作品链接。");
+  rec ||= await PT.readArtist(meta.uid);
+  const known = PT.pageState(rec?.illusts, id).count;
+  if (known && known !== meta.count) throw new Error("作品页数已变化，请先核对原作。");
+  if (!edit) return pageInfo(rec, meta);
+  if (count !== meta.count || revision !== (rec?.revision || "")) throw new Error("选图记录已变化，请重新打开选图。");
+  const pages = PT.pageNumbers(selected, count);
+  const keep = new Set(pages);
+  const removing = pageInfo(rec, meta).managed.filter((p) => !keep.has(p));
+  if (removing.length > 1 && !confirmed) throw new Error("请先确认批量删除文件。");
+  if (!rec) {
+    rec = PT.normalizeRecord({ userId: meta.uid, userName: meta.userName,
+      enabled: !!pages.length, illusts: { scope: { mode: "selected" } } });
+  }
+  if (meta.published) rec.illusts.published[id] = meta.published;
+  const { record, removed, unmanaged } = await PT.selectPages(rec, id, count, pages);
+  return { ...pageInfo(record, meta), removed, unmanaged };
 }
 
-function callTab(tabId, message) {
-  return new Promise((resolve, reject) => {
-    chrome.tabs.sendMessage(tabId, message, (response) => {
-      const err = chrome.runtime.lastError;
-      if (err) {
-        reject(new Error(err.message));
-        return;
-      }
-      if (!response?.ok) {
-        reject(new Error(response?.error || "页面脚本没有返回结果"));
-        return;
-      }
-      resolve(response.result);
-    });
-  });
+async function subscribe({ uid, kind, id, choice = "want" }) {
+  if (kind) {
+    if (!PT.KINDS.includes(kind) || !PT.isId(id)) throw new Error("无效的作品。");
+    const owner = await PT.fetchWorkOwner(kind, id);
+    if (uid && owner.userId !== uid) throw new Error("作品不属于此作者，请在作品详情页操作。");
+    uid = owner.userId;
+  }
+  if (!PT.isId(uid)) throw new Error("请输入作者 UID 或作品链接。");
+  let rec = await PT.readArtist(uid);
+  if (!rec) {
+    rec = PT.normalizeRecord(await PT.fetchUser(uid));
+    if (kind) {
+      rec.enabled = !["cancel", "exclude", "delete"].includes(choice);
+      rec.downloadIllusts = kind === "illusts";
+      rec.downloadNovels = kind === "novels";
+      rec[kind].scope.mode = "selected";
+    }
+  }
+  if (kind && ["cancel", "exclude", "delete"].includes(choice)) {
+    return PT.cancelWorks(rec, [{ kind, id }]);
+  }
+  if (kind) {
+    const next = PT.chooseWork(rec, kind, id, choice);
+    const leaving = choice === "from" ? PT.leavingScope(rec, next) : [];
+    if (leaving.length) return { review: leaving.length, uid, revision: rec.revision };
+    rec = next;
+  }
+  if (!kind) {
+    if (PT.onlyExclusions(rec)) {
+      rec.downloadIllusts = true;
+      rec.illusts.scope.mode = "new";
+    }
+    rec.enabled = true;
+  }
+  await PT.saveArtist(rec);
+  return { uid, name: rec.userName };
 }
+
+async function planArtist(rec, limit) {
+  const works = await PT.fetchUserWorks(rec.userId);
+  const needDates = (kind) => {
+    const bucket = rec[kind];
+    if (!rec[PT.FLAGS[kind]] || !bucket.scope.ranges.length) return [];
+    return works[kind].filter((id) => !bucket.published[id]);
+  };
+  const warnings = [];
+  for (const kind of PT.KINDS) {
+    const ids = needDates(kind);
+    if (!ids.length) continue;
+    try {
+      const dates = await PT.fetchPublishTimes(rec.userId, kind, ids, () => stopping);
+      Object.assign(rec[kind].published, dates);
+    } catch (error) {
+      warnings.push(`${PT.LABELS[kind]}日期查询失败，仍会处理指定的作品。${error.message}`);
+    }
+  }
+  const result = PT.planArtist(rec, works, limit);
+  result.warnings.push(...warnings);
+  await PT.saveArtist(rec);
+  return result;
+}
+
+async function updateAll() {
+  const library = await PT.openLibrary();
+  const records = await PT.readLibrary();
+  const artists = Object.values(records).filter((a) => a.enabled && (a.downloadIllusts || a.downloadNovels));
+  if (!artists.length) throw new Error("还没有启用的订阅，请先添加作者或作品。");
+  const { settings } = await chrome.storage.local.get("settings");
+  const limit = settings?.firstSyncLimit ?? 15;
+  const batch = new Date().toISOString().replace(/\D/g, "").slice(0, 14);
+  const progress = {
+    batch, stage: "checking", artistCount: artists.length, checked: 0,
+    total: 0, saved: 0, failed: 0, imageTotal: 0, imageSaved: 0, errors: [], current: "", started: Date.now(),
+  };
+  const save = () => chrome.storage.local.set({ progress });
+  const warn = (message) => {
+    progress.errors.unshift(message);
+    progress.errors.length = Math.min(50, progress.errors.length);
+  };
+  const plan = [];
+  running = true;
+  stopping = false;
+  try {
+    for (const rec of artists) {
+      if (stopping) break;
+      progress.current = rec.userName;
+      await save();
+      try {
+        const result = await planArtist(rec, limit);
+        for (const work of result.plan) plan.push(work);
+        result.warnings.forEach((message) => warn(`${rec.userName} · ${message}`));
+      } catch (error) {
+        warn(`${rec.userName} · ${error.message}`);
+      }
+      progress.total = plan.length;
+      progress.checked++;
+    }
+    progress.stage = "downloading";
+    for (const { uid, kind, id } of plan) {
+      if (stopping) break;
+      const rec = records[uid];
+      const label = `${rec.userName} · ${PT.LABELS[kind]} #${id}`;
+      progress.current = label;
+      await save();
+      try {
+        await PT.downloadWork(rec, kind, id, batch, () => stopping, async (page, count, image) => {
+          if (kind === "illusts") {
+            progress.imageTotal += image?.planned || (image?.extra ? 1 : 0);
+            if (image?.saved) progress.imageSaved++;
+          }
+          if (page) progress.current = `${label} · 第 ${page} 张 / 共 ${count} 张`;
+          await save();
+        }, library?.root);
+        progress.saved++;
+      } catch (error) {
+        if (stopping) break;
+        progress.failed++;
+        warn(`${label} · ${error.message}`);
+        records[uid] = await PT.readArtist(uid);
+      }
+    }
+    progress.stage = stopping ? "paused" : progress.errors.length ? "warning" : "complete";
+  } catch (error) {
+    warn(error.message);
+    progress.stage = "paused";
+  } finally {
+    running = false;
+    progress.current = "";
+    progress.finished = Date.now();
+    await save();
+  }
+}
+
+async function handle(message, sender) {
+  const { action, uid, kind, id } = message;
+  if (action === "protocol") return PT.PROTOCOL;
+  if (action === "pageInfo") return pageAction(message);
+  if (action === "pages") return PT.exclusive(() => pageAction(message));
+  if (action === "subscribe") return PT.exclusive(() => subscribe(message));
+  if (action === "owner") return PT.fetchWorkOwner(kind, id);
+  if (action === "unfollow" || action === "scope") {
+    if (!PT.isId(uid)) throw new Error("作者 UID 无效。");
+    return PT.exclusive(async () => {
+      const rec = await PT.readArtist(uid);
+      if (!rec || rec.revision !== message.revision) throw new Error("作者记录已变化，请重新核对。");
+      if (action === "unfollow") {
+        rec.enabled = false;
+        const result = await PT.cancelWorks(rec, PT.trackedFiles(rec));
+        await PT.commitChanges({}, [uid]);
+        return result;
+      }
+      let next = rec;
+      for (const key of PT.KINDS) {
+        if (message.scopes[key]) next = PT.setScope(next, key, message.scopes[key]);
+      }
+      const leaving = PT.leavingScope(rec, next);
+      if (leaving.length && !message.confirmed) return { review: leaving.length };
+      return PT.cancelWorks(next, leaving);
+    });
+  }
+  if (action === "work") {
+    if (!PT.KINDS.includes(kind) || !PT.isId(id) || !PT.isId(uid)) throw new Error("无效作品。");
+    return PT.exclusive(async () => {
+      const record = await PT.readArtist(uid);
+      if (!record) throw new Error("请先订阅作者。");
+      const bucket = record[kind];
+      if (![bucket.ids, bucket.pending, bucket.scope.ids, bucket.scope.exclude].some((list) => list.includes(id))) {
+        const owner = await PT.fetchWorkOwner(kind, id);
+        if (owner.userId !== uid) throw new Error("作者与作品不匹配。");
+      }
+      if (["cancel", "exclude", "delete"].includes(message.choice)) return PT.cancelWorks(record, [{ kind, id }]);
+      const next = PT.chooseWork(record, kind, id, message.choice);
+      const leaving = message.choice === "from" ? PT.leavingScope(record, next) : [];
+      if (leaving.length) {
+        if (!message.confirmed || message.revision !== record.revision) {
+          return { review: leaving.length, uid, revision: record.revision };
+        }
+        return PT.cancelWorks(next, leaving);
+      }
+      await PT.saveArtist(next);
+    });
+  }
+  if (sender.tab && !sender.url?.startsWith(chrome.runtime.getURL(""))) throw new Error("请在侧栏管理。");
+  switch (action) {
+    case "update":
+      return PT.exclusive(updateAll);
+    case "stop":
+    case "status": {
+      if (action === "stop") stopping = true;
+      const { progress } = await chrome.storage.local.get("progress");
+      if (!running && ["checking", "downloading"].includes(progress?.stage)) {
+        await chrome.storage.local.set({ progress: { ...progress, stage: "paused", current: "" } });
+      }
+      return;
+    }
+    case "catalog":
+      if (!PT.isId(uid)) throw new Error("作者 UID 无效。");
+      return PT.fetchUserWorks(uid);
+    case "user":
+      return PT.fetchUser(uid);
+    default:
+      throw new Error("请重新加载 Pixiv 页面。");
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (!message.action) return false;
+  handle(message, sender)
+    .then((result) => respond({ ok: true, result }))
+    .catch((error) => respond({ ok: false, error: error.message || String(error) }));
+  return true;
+});

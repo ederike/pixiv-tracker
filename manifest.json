@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Pixiv 跟踪",
-  "version": "1.3.7",
-  "description": "维护作者跟踪名单，按每个文件夹里的下载记录，只把新作品交给 Powerful Pixiv Downloader。",
+  "version": "2.2.1",
+  "description": "在 Pixiv 标记作者和作品，按作者、日期、作品和单张图片跟踪，内置原图与小说下载。",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -23,7 +23,13 @@
   "background": {
     "service_worker": "background.js"
   },
-  "permissions": ["storage", "tabs", "sidePanel", "downloads", "declarativeNetRequest", "scripting"],
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "sidePanel",
+    "downloads",
+    "declarativeNetRequest"
+  ],
   "host_permissions": [
     "https://www.pixiv.net/*",
     "https://pixiv.net/*",
@@ -41,16 +47,20 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://www.pixiv.net/*", "https://pixiv.net/*"],
+      "matches": [
+        "https://www.pixiv.net/*",
+        "https://pixiv.net/*"
+      ],
       "js": [
         "lib/constants.js",
         "lib/ids.js",
         "lib/records.js",
-        "lib/pixiv.js",
-        "lib/ppd.js",
+        "lib/storage.js",
         "content.js"
       ],
-      "css": ["content.css"],
+      "css": [
+        "content.css"
+      ],
       "run_at": "document_idle"
     }
   ]
