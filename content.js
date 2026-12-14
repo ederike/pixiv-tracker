@@ -17,11 +17,10 @@
   connect.type = "button";
   connect.hidden = true;
   connect.textContent = "已存本机 · 连接文件夹";
-  connect.title = "打开侧栏，连接后同步选择并删除仍被取消的文件";
+  connect.title = "打开授权页，连接后同步选择并删除仍被取消的文件";
   connect.onclick = async (event) => {
     if (!event.isTrusted) return;
     try {
-      // Preserve the user gesture required by chrome.sidePanel.open.
       const reply = await chrome.runtime.sendMessage({ action: "connectFolder" });
       if (!reply?.ok) throw new Error();
     } catch {
@@ -29,6 +28,21 @@
     }
   };
   document.body.append(dock, notice, connect);
+
+  // Permissions can be restored in another window while this tab is hidden.
+  // Only retry a pending queue. A background retry must never show a prompt.
+  let resuming = false;
+  async function resumeLibrary() {
+    if (connect.hidden || document.hidden || resuming) return;
+    resuming = true;
+    try {
+      await PT.request("resumeLibrary");
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      resuming = false;
+    }
+  }
 
   const icons = {
     add: "M12 5v14M5 12h14",
@@ -123,12 +137,23 @@
     }
   }
 
-  function getPages(id, uid) {
+  async function getPages(id, uid, previews = true) {
     // Cards never trigger metadata requests until the user opens the picker.
     if (viewer?.id !== id) return PT.request("pageInfo", { id, uid });
     const view = viewer;
-    if (view.info && view.info.thumbs?.length) return Promise.resolve(view.info);
-    view.loading ||= PT.request("pageInfo", { id, uid }).then((info) => {
+    if (previews && view.loading && !view.previews) await view.loading;
+    if (view.info && (!previews || view.info.thumbs?.length)) return view.info;
+    if (view.loading) return view.loading;
+    view.previews = previews;
+    view.loading = PT.request("pageInfo", { id, uid, previews }).then((info) => {
+      // Shared placeholders are ambiguous. Never let the last page win.
+      view.paths.clear();
+      info.paths?.forEach((paths, n) => {
+        for (const path of paths) {
+          const prior = view.paths.get(path);
+          view.paths.set(path, prior == null || prior === n ? n : UNRESOLVED);
+        }
+      });
       view.info = info;
       if (viewer === view) schedule();
       return info;
@@ -352,8 +377,11 @@
       const title = (partial ? `已选 ${pages.selected.length} / ${pages.count} 张，已存 ${pages.saved.length} 张，` : "") + "按图片选择跟踪";
       const tone = pages.cleanup.length ? "pt-danger" : partial ? (pages.pending.length ? "pt-wait" : "pt-on") : "pt-extra";
       const select = button("pages", caption, title, async (current) => {
+        const view = viewer;
+        const url = location.href;
         const info = await getPages(id, uid);
-        if (current()) openPicker(info);
+        // Finishing the first metadata request may have rebuilt the dock.
+        if (current() || (view?.id === id && viewer === view && location.href === url && view.info === info)) openPicker(info);
       }, tone + (partial ? " pt-partial" : ""));
       group.append(select);
     }
@@ -402,11 +430,55 @@
     }
     animate();
   });
+  const sizes = new ResizeObserver(animate);
 
-  function imagePage(img, id) {
-    const source = img.currentSrc || img.src;
-    const match = source.match(/^https:\/\/i\.pximg\.net\/[^?#]*\/(\d+)_p(\d+)(?:_[^/.?#]+)?\.\w+(?:[?#]|$)/);
-    return match?.[1] === id ? Number(match[2]) : -1;
+  const OUTSIDE = -1;
+  const UNRESOLVED = -2;
+
+  function imagePage(img, view) {
+    // Lazy readers may use a placeholder, a responsive source, or a blob
+    // inside a link to the original. Never infer page numbers from DOM order.
+    const { id, info, paths } = view;
+    const link = img.closest("a[href]");
+    if (link && !PT.pixivImagePath(link.href)) {
+      const target = PT.parseUserInput(link.href);
+      if (target && (target.kind !== "illusts" || target.id !== id)) return OUTSIDE;
+    }
+    const artwork = img.closest("[data-illust-id]");
+    if (artwork?.dataset.illustId && artwork.dataset.illustId !== id) return OUTSIDE;
+    const responsive = img.srcset || img.parentElement?.tagName === "PICTURE";
+    const background = img.style.backgroundImage.match(/^url\(["']?([^"')]+)["']?\)$/)?.[1];
+    const candidates = [responsive ? img.currentSrc : img.src, responsive ? img.src : img.currentSrc,
+      img.dataset.src, img.dataset.original, img.dataset.lazySrc, img.poster, background,
+      img.srcset, img.dataset.srcset, link?.href];
+    if (img.parentElement?.tagName === "PICTURE") {
+      for (const item of img.parentElement.querySelectorAll("source[srcset]")) candidates.push(item.srcset);
+    }
+    let workAsset = false;
+    for (const source of candidates) {
+      if (!source) continue;
+      const path = PT.pixivImagePath(source);
+      if (!path) continue;
+      const identity = PT.imageIdentity(path);
+      if (identity) return identity.id === id ? identity.page : OUTSIDE;
+      if (paths.has(path)) return paths.get(path);
+      if (/\/(?:img-master|img-original|custom-thumb|img-zip-ugoira)\//.test(path)) workAsset = true;
+    }
+    // An opaque main image (e.g. a blob) can only be bound directly when
+    // there is one possible page. Don't guess a page in a virtualized manga.
+    const reader = artwork || img.closest("figure, [role=figure], dialog[open]");
+    if (!img.matches("img, canvas, video") && !workAsset) return OUTSIDE;
+    if (img.closest("aside, header, footer, [role=listitem]") && !reader) return OUTSIDE;
+    if (img.matches("canvas, video")) {
+      if (!reader && !img.closest("main")) return OUTSIDE;
+      if (info?.animated) return 0;
+      if (info && !reader) return OUTSIDE;
+    } else if (!workAsset && !reader) return OUTSIDE;
+    if (!workAsset && img.src && !/^(?:blob:|data:)/.test(img.src)) return OUTSIDE;
+    const index = img.closest("[data-page-index]")?.dataset.pageIndex;
+    if (reader && /^\d+$/.test(index) && Number(index) < info?.count) return Number(index);
+    if (reader && info?.count === 1) return 0;
+    return UNRESOLVED;
   }
 
   function clearControls() {
@@ -418,25 +490,44 @@
     const row = document.createElement("span");
     row.className = "pt-actions pt-image-control";
     sources.set(row, { key: generation + location.href, info, n });
-    const chosen = info.selected.includes(n);
-    const saved = info.saved.includes(n);
+    if (n === UNRESOLVED) {
+      row.append(button("pages", "选图跟踪", "选择这件作品要跟踪的图片", async () => {
+        const url = location.href;
+        const latest = await getPages(view.id, info?.uid);
+        if (viewer === view && location.href === url && img.isConnected && imagePage(img, view) !== OUTSIDE) openPicker(latest);
+      }));
+      controlHost(img).append(row);
+      return row;
+    }
+    const chosen = info?.selected.includes(n);
+    const saved = info?.saved.includes(n);
     const label = "第 " + (n + 1) + " 张";
     const title = chosen ? "取消" + label + (info.managed.includes(n) ? "并删除本地图片" : "") : "跟踪" + label;
     const toggle = button(saved ? "saved" : chosen ? "check" : "add",
-      chosen ? (saved ? "已保存 " : "已跟踪 ") + label : title, title, async () => {
-        if (viewer !== view || view.info !== info || !img.isConnected || imagePage(img, view.id) !== n) {
+      chosen ? (saved ? "已保存 " : "已跟踪 ") + label : title, title, async (current) => {
+        const latest = info || await getPages(view.id, owners.get("illusts" + view.id), false);
+        if (!current() || viewer !== view || view.info !== latest || !img.isConnected || imagePage(img, view) !== n) {
           schedule();
           return;
         }
-        const selected = chosen ? info.selected.filter((p) => p !== n) : [...info.selected, n].sort((a, b) => a - b);
-        await savePages(info, selected);
+        if (n >= latest.count) throw new Error("图片编号与作品页数不符，请刷新作品页。");
+        // A click on a still-loading plus must never become a cancellation.
+        if (!info && latest.selected.includes(n)) return toast(label + "已在跟踪中");
+        const selected = chosen ? latest.selected.filter((p) => p !== n) : [...latest.selected, n].sort((a, b) => a - b);
+        await savePages(latest, selected);
       }, chosen ? "pt-toggle " + (saved ? "pt-on" : "pt-wait") : "");
-    toggle.setAttribute("aria-pressed", String(chosen));
+    if (info) toggle.setAttribute("aria-pressed", String(chosen));
     if (chosen) toggle.insertAdjacentHTML("beforeend",
       `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${icons.trash}"/></svg><span>取消${label}</span>`);
     row.append(toggle);
-    document.body.append(row);
+    controlHost(img).append(row);
     return row;
+  }
+
+  function controlHost(img) {
+    // A control on the document body would sit behind a modal reader.
+    return img.closest("dialog[open]") ||
+      (document.fullscreenElement?.contains(img) ? document.fullscreenElement : document.body);
   }
 
   function drawCurrent() {
@@ -453,56 +544,78 @@
     const positions = new Map();
     for (const img of visible) {
       const n = view.images.get(img);
-      if (!img.isConnected || n == null || imagePage(img, view.id) !== n) continue;
+      if (!img.isConnected || n == null || imagePage(img, view) !== n) continue;
       const box = img.getBoundingClientRect();
       const right = Math.min(innerWidth, box.right);
       const top = Math.max(0, box.top);
-      if (right - Math.max(0, box.left) < 170 || Math.min(innerHeight, box.bottom) - top < 72 || box.height < 150) continue;
-      if (!info && !view.requested) {
-        view.requested = true;
-        getPages(view.id, owners.get("illusts" + view.id)).catch(() => {
-          // Opening 选图 retries a failed preview.
-        });
-      }
-      if (info?.count > 1 && n < info.count) positions.set(img, { n, top, right });
+      const width = right - Math.max(0, box.left);
+      const height = Math.min(innerHeight, box.bottom) - top;
+      if (width <= 0 || height <= 0 || getComputedStyle(img).visibility !== "visible") continue;
+      positions.set(img, { n, top, right, width, height });
+    }
+    const needPaths = info?.count > 1 && !info.thumbs?.length && !view.resolved &&
+      [...positions.values()].some(({ n }) => n === UNRESOLVED);
+    if (needPaths) {
+      view.resolved = true;
+      getPages(view.id, info.uid).catch(() => { /* The picker can retry. */ });
+    } else if (positions.size && !info && !view.requested) {
+      view.requested = true;
+      getPages(view.id, owners.get("illusts" + view.id), false).catch(() => {
+        // Retry once automatically. Each button can also retry on demand.
+        if (viewer !== view || view.retry) return;
+        view.retry = setTimeout(() => {
+          view.requested = false;
+          animate();
+        }, 1500);
+      });
     }
     for (const [img, row] of controls) {
       const source = sources.get(row);
-      if (positions.get(img)?.n === source.n && source.info === info && source.key === generation + location.href && row.isConnected) continue;
+      if (positions.get(img)?.n === source.n && source.info === info && source.key === generation + location.href &&
+          row.isConnected && row.parentElement === controlHost(img)) continue;
       row.remove();
       controls.delete(img);
     }
-    for (const [img, { n, top, right }] of positions) {
+    for (const [img, { n, top, right, width, height }] of positions) {
       let row = controls.get(img);
       if (!row) {
         row = imageControl(view, img, n, info);
         controls.set(img, row);
       }
-      row.style.top = Math.min(top + 12, innerHeight - 50) + "px";
-      row.style.right = innerWidth - right + 12 + "px";
+      const compact = width < 164 || height < 60;
+      const inset = compact ? 3 : 12;
+      row.classList.toggle("pt-compact", compact);
+      row.style.top = Math.min(top + inset, innerHeight - (compact ? 32 : 48)) + "px";
+      row.style.right = innerWidth - right + inset + "px";
     }
   }
 
   function syncViewer(page) {
     if (viewer && (page?.kind !== "illusts" || viewer.id !== page.id)) {
+      clearTimeout(viewer.retry);
       observer.disconnect();
+      sizes.disconnect();
       visible.clear();
       clearControls();
       viewer = null;
     }
     if (page?.kind !== "illusts") return;
-    viewer ||= { id: page.id, images: new Map() };
+    viewer ||= { id: page.id, images: new Map(), paths: new Map() };
     const images = new Map();
-    for (const img of document.images) {
-      if (img.closest("#pixiv-tracker-images, nav, [hidden], [aria-hidden=true]")) continue;
-      const n = imagePage(img, page.id);
-      if (n < 0) continue;
+    for (const img of document.querySelectorAll('img, canvas, video, [style*="background-image"]')) {
+      if (img.closest("#pixiv-tracker-images, nav, [hidden]")) continue;
+      const n = imagePage(img, viewer);
+      if (n === OUTSIDE) continue;
       images.set(img, n);
-      if (!viewer.images.has(img)) observer.observe(img);
+      if (!viewer.images.has(img)) {
+        observer.observe(img);
+        sizes.observe(img);
+      }
     }
     for (const img of viewer.images.keys()) {
       if (!images.has(img)) {
         observer.unobserve(img);
+        sizes.unobserve(img);
         visible.delete(img);
       }
     }
@@ -589,13 +702,28 @@
   });
   chrome.storage.local.get("libraryLocation").then(({ libraryLocation }) => {
     connect.hidden = !libraryLocation?.pending;
+    resumeLibrary();
   });
+  document.addEventListener("visibilitychange", resumeLibrary);
+  window.addEventListener("focus", resumeLibrary);
   PT.readLibrary().then((data) => { records = data; refresh(); });
   new MutationObserver((changes) => {
     if (changes.some((c) => !dock.contains(c.target) && !picker?.contains(c.target) &&
       (c.type === "attributes" || c.type === "characterData" || [...c.addedNodes, ...c.removedNodes].some((node) =>
         node.nodeType === 1 && !node.classList.contains("pt-actions"))))) schedule();
-  }).observe(document.body, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["href", "src", "srcset"] });
+  }).observe(document.body, { childList: true, characterData: true, subtree: true, attributes: true,
+    attributeFilter: ["href", "src", "srcset", "data-src", "data-srcset", "data-original", "data-lazy-src",
+      "poster", "data-page-index", "data-illust-id", "hidden", "open"] });
+  new MutationObserver((changes) => {
+    if (!viewer) return;
+    for (const { target, attributeName } of changes) {
+      if (target.closest(".pt-actions, #pixiv-tracker-images")) continue;
+      if (attributeName === "style" && (target.style.backgroundImage || viewer.images.has(target)) &&
+          imagePage(target, viewer) !== (viewer.images.get(target) ?? OUTSIDE)) schedule();
+      if (!frame && [...visible].some((img) => target.contains(img))) animate();
+    }
+  }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["style", "class"] });
+  document.addEventListener("fullscreenchange", animate);
   window.addEventListener("scroll", animate, { capture: true, passive: true });
   window.addEventListener("resize", animate);
   window.addEventListener("load", (event) => {

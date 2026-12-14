@@ -1,10 +1,16 @@
 const $ = (id) => document.getElementById(id);
 const labels = PT.LABELS;
 const flags = PT.FLAGS;
+const accessTab = location.hash === "#access";
+if (accessTab) {
+  document.body.classList.add("access-tab");
+  document.title = "作品库授权 · Pixiv 跟踪";
+}
 const state = {
   records: {},
   location: null,
   disconnected: false,
+  accessIssue: "",
   busy: false,
   progress: null,
   settings: { ...PT.DEFAULT_SETTINGS },
@@ -137,13 +143,38 @@ function imageText({ selected, saved, pending, cleanup, unknown }) {
   return parts.join(" · ");
 }
 
-function render() {
+function renderAccess(connect) {
   const pending = !!state.location?.pending;
-  const connect = state.disconnected || pending;
-  $("folderAccess").hidden = !state.location || !connect;
+  $("folderAccess").hidden = !accessTab && (!state.location || !connect);
+  if ($("folderAccess").hidden) return;
+  $("accessLink").hidden = accessTab;
+  $("closeAccess").hidden = !accessTab;
+  $("connectFolder").hidden = $("pickOriginal").hidden = !connect || !state.location;
+  $("connectFolder").disabled = $("pickOriginal").disabled = state.busy || inProgress();
   $("folderStatus").textContent = pending ? "选择已保存在本机" : "暂时无法访问文件夹";
-  $("folderMessage").textContent = `点「连接文件夹」，在 Chrome 中允许读写「${state.location?.name}」。` +
-    (pending ? "连接后同步选择并删除仍被取消的文件。重新添加的图片在一键更新时下载。" : "如果没有弹窗，请点「选择原文件夹」。");
+  const name = state.location?.name;
+  $("folderMessage").textContent = (accessTab ?
+    `点「连接文件夹」，允许扩展读写「${name}」。如果 Chrome 提供「每次访问都允许」，请选择该项以减少重复授权。` :
+    `要记住「${name}」的读写权限，请打开「长期授权」，在 Chrome 提示中选择「每次访问都允许」（如有）。`) +
+    (pending ? "连接后会同步选择并删除仍被取消的文件。" : "");
+  if (accessTab && state.accessIssue) {
+    $("folderStatus").textContent = "作品库未能同步";
+    $("folderMessage").textContent = state.accessIssue;
+  } else if (accessTab && state.location && (state.busy || inProgress())) {
+    $("folderStatus").textContent = "正在检查作品库";
+    $("folderMessage").textContent = "请等待当前操作完成。";
+  } else if (accessTab && (!state.location || !connect)) {
+    $("folderStatus").textContent = state.location ? `「${name}」当前可读写` : "尚未选择作品库";
+    $("folderMessage").textContent = state.location ?
+      "当前无需重新授权。扩展无法判断授权期限。如果以后再次提示，请在此页连接并选择「每次访问都允许」（如有）。" :
+      "请先在扩展侧栏的设置中选择作品库。";
+  }
+}
+
+function render() {
+  const connect = state.disconnected || !!state.location?.pending;
+  renderAccess(connect);
+  if (accessTab) return;
   $("rootLabel").textContent = libraryLabel();
   $("rootHint").textContent = libraryHint();
   $("chooseLibrary").textContent = state.location ? "更换作品库" : "选择作品库";
@@ -215,11 +246,13 @@ function render() {
 async function run(task) {
   if (state.busy) return;
   state.busy = true;
+  state.accessIssue = "";
   try {
     await PT.checkBackground();
     await task();
   } catch (error) {
-    if (error.name === "NotAllowedError" || error.name === "SecurityError") state.disconnected = true;
+    if (PT.accessError(error)) state.disconnected = true;
+    else if (accessTab && error.name !== "AbortError") state.accessIssue = error.message;
     if (error.name !== "AbortError") log(error.message, true);
   } finally {
     state.busy = false;
@@ -326,7 +359,7 @@ async function editSettings() {
       <div class="toolbar">
         <button type="button" data-library="choose">${state.location ? "更换作品库" : "选择作品库"}</button>
         <button type="button" data-library="locate">定位目录</button>
-        ${state.location ? '<button type="button" data-library="reload">连接文件夹</button><button type="button" data-library="default">切回默认目录</button>' : ""}
+        ${state.location ? '<button type="button" data-library="reload">连接文件夹</button><a href="sidepanel.html#access" target="_blank" rel="noopener">长期授权 ↗</a><button type="button" data-library="default">切回默认目录</button>' : ""}
       </div>
     </section>
     <label>首次跟新作，每类取最近多少件
@@ -356,6 +389,7 @@ $("settingsToggle").onclick = () => run(editSettings);
 $("chooseLibrary").onclick = () => run(selectLibrary);
 $("locateLibrary").onclick = () => run(() => locateLibrary());
 $("connectFolder").onclick = $("reloadLibrary").onclick = () => run(reloadLibrary);
+$("closeAccess").onclick = () => window.close();
 $("pickOriginal").onclick = () => run(selectLibrary);
 $("helpOpen").onclick = () => run(() => dialog("使用说明", `
   <p>登录 Pixiv 后，在设置中选择作品库。迁移时复制整库及索引，新设备重新选择这个目录即可。</p>
@@ -433,6 +467,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     } else if (key === "libraryLocation") {
       state.location = change.newValue;
       state.disconnected = false;
+      state.accessIssue = "";
       redraw = true;
     } else if (key === "settings") {
       state.settings = { ...PT.DEFAULT_SETTINGS, ...change.newValue };
@@ -454,18 +489,26 @@ async function loadPanel() {
   state.records = await PT.readLibrary();
 }
 
+async function restoreAccess() {
+  if (!state.location || inProgress()) return;
+  try {
+    await PT.exclusive(() => PT.syncLibrary({ refresh: true }));
+    state.disconnected = false;
+  } catch (error) {
+    state.disconnected = PT.accessError(error);
+    if (!state.disconnected) {
+      state.accessIssue = error.message;
+      $("library").open = true;
+      if (!accessTab) log(error.message, true);
+    }
+  }
+}
+
+window.addEventListener("focus", () => {
+  if (state.disconnected || state.location?.pending) run(restoreAccess);
+});
 run(async () => {
   await PT.request("status");
   await loadPanel();
-  if (state.location && !inProgress()) {
-    try {
-      await PT.exclusive(() => PT.syncLibrary({ refresh: true }));
-    } catch (error) {
-      state.disconnected = error.name === "NotAllowedError";
-      if (!state.disconnected) {
-        $("library").open = true;
-        log(error.message, true);
-      }
-    }
-  }
+  await restoreAccess();
 });

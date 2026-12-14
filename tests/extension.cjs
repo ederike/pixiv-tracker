@@ -254,6 +254,221 @@ const assert = require("node:assert/strict");
     }), ["99001", [98,299], [98,299], [98,299]]);
     assert.equal(await page.evaluate(() => prompts), 1);
     console.log("From-ID tracking, immediate deletion, delayed re-download and offline changes across reconnect passed.");
+
+    const loseAccess = () => worker.evaluate(() => {
+      PT.libraryHandle = async () => ({ queryPermission: async () => "prompt" });
+    });
+    const restoreAccess = () => worker.evaluate(() => { PT.libraryHandle = self.originalHandle; });
+    await loseAccess();
+    assert.equal(await page.evaluate(async () => (await select([299])).deferred), true);
+    await restoreAccess();
+    // The first edit after permission returns re-selects 98. Flushing the
+    // queue before applying it would wrongly delete both files.
+    assert.deepEqual(await page.evaluate(async () => {
+      const result = await select([98]);
+      const { data } = await PT.openLibrary();
+      const artist = data.artists["99000"];
+      return [await filePages(), result.saved, result.revision === artist.revision,
+        artist.illusts.pages["99001"].selected, artist.illusts.scope.fromId, prompts];
+    }), [[98], [98], true, [98], "99001", 1]);
+    await loseAccess();
+    await page.evaluate(() => select([98, 299]));
+    await restoreAccess();
+    await page.evaluate(() => PT.request("resumeLibrary"));
+    await page.locator("#folderAccess").waitFor({ state: "hidden" });
+    assert.deepEqual(await page.evaluate(async () =>
+      (await PT.openLibrary()).data.artists["99000"].illusts.pages["99001"].selected), [98, 299]);
+    console.log("Permission recovery on edit and on tab return preserves re-selected files without prompts.");
+
+    // Simulate Chrome's permission UI only in the dedicated extension tab.
+    await browser.addInitScript(() => {
+      if (location.hash !== "#access") return;
+      window.prompts = 0;
+      FileSystemDirectoryHandle.prototype.queryPermission = async () => prompts ? "granted" : "prompt";
+      FileSystemDirectoryHandle.prototype.requestPermission = async ({ mode }) => {
+        if (!navigator.userActivation.isActive || mode !== "readwrite") throw new Error("Missing click or wrong mode");
+        prompts++;
+        return "granted";
+      };
+      window.showDirectoryPicker = () => { throw new Error("Should reuse the stored folder"); };
+    });
+    await loseAccess();
+    await page.evaluate(() => select([98]));
+    const [access] = await Promise.all([browser.waitForEvent("page"), page.locator("#accessLink").click()]);
+    access.setDefaultTimeout(4500);
+    await access.locator("#connectFolder").waitFor();
+    assert.equal(new URL(access.url()).hash, "#access");
+    assert.match(await access.locator("#folderMessage").textContent(), /每次访问都允许/);
+    assert.equal(await access.evaluate(() => prompts), 0);
+    await restoreAccess();
+    await access.locator("#connectFolder").click();
+    await access.getByText(/当前可读写/).waitFor();
+    assert.equal(await access.evaluate(() => prompts), 1);
+    await page.locator("#folderAccess").waitFor({ state: "hidden" });
+    await access.close();
+    console.log("A foreground permission tab reuses the IndexedDB handle and synchronizes the panel.");
+
+    // Exercise the installed content script and worker together, including
+    // single-image works both inside and outside the author's starting ID.
+    await worker.evaluate(() => {
+      self.lookups = [];
+      const slowLookup = new Promise((resolve) => { self.finishLookup = resolve; });
+      PT.pixivAjax = async (path) => {
+        const id = path.split("/")[3];
+        lookups.push(path);
+        if (id === "99103" && lookups.filter((url) => url === path).length === 1) throw new Error("offline");
+        if (id === "99105") await slowLookup;
+        if (id === "99106") {
+          if (path.endsWith("/pages")) return ["cover", "second", "last"].map((name) =>
+            ({ urls: { regular: "https://i.pximg.net/img-master/" + name + ".webp?size=900" } }));
+          return { id, userId: "99100", pageCount: 3, urls: { regular: "https://i.pximg.net/img-master/cover.webp" } };
+        }
+        if (id === "99107") return { id, userId: "99100", pageCount: 1, illustType: 2 };
+        if (id === "123456789") return { id, userId: "99108", userName: "Fixture", pageCount: 3 };
+        return { id, userId: "99100", userName: "Test", pageCount: id === "99104" ? 3 : 1 };
+      };
+    });
+    const pixiv = await browser.newPage();
+    pixiv.setDefaultTimeout(5000);
+    await pixiv.route("**/*", (route) => {
+      if (route.request().resourceType() === "image") {
+        return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="80"/>' });
+      }
+      const id = route.request().url().split("/").pop();
+      return route.fulfill({ contentType: "text/html", body: `<!doctype html><meta charset="utf-8">
+        <style>img {display:block;width:128px;height:80px}</style>
+        <img id="art" src="https://i.pximg.net/img-master/img/${id}_p0_master1200.jpg">
+        <img src="https://i.pximg.net/img-master/img/99999_p0_master1200.jpg">` });
+    });
+    const go = (id) => pixiv.goto("https://www.pixiv.net/artworks/" + id);
+    const buttons = pixiv.locator(".pt-image-control button");
+    const checked = (state) => pixiv.locator('.pt-image-control button[aria-pressed="' + state + '"]');
+    await go(99101);
+    await checked(false).click();
+    await checked(true).click();
+    await checked(false).waitFor();
+    assert.equal(await buttons.count(), 1);
+    assert.deepEqual(await worker.evaluate(async () => (await PT.readArtist("99100")).illusts.scope.exclude), ["99101"]);
+    await go(99102);
+    await checked(false).waitFor();
+    await pixiv.locator('#pixiv-tracker-dock button[title="从这件作品开始跟踪"]').click();
+    await checked(true).waitFor();
+    await go(99103);
+    await buttons.waitFor();
+    await checked(true).waitFor(); // failed metadata lookup retries without opening the picker
+    await checked(true).click();
+    await checked(false).waitFor();
+    await checked(false).click();
+    await checked(true).waitFor();
+    assert.equal(await worker.evaluate(async () => (await PT.readArtist("99100")).illusts.scope.fromId), "99102");
+    await go(99101);
+    await checked(false).click(); // restore an excluded work below the starting ID
+    await checked(true).waitFor();
+    await go(99104);
+    await checked(true).waitFor();
+    await pixiv.evaluate(() => {
+      const art = document.getElementById("art");
+      art.insertAdjacentHTML("afterend", '<img id="lazy" data-src="https://i.pximg.net/img-original/99104_p1.png">' +
+        '<a href="https://i.pximg.net/img-original/99104_p2.png"><img src="data:,"></a>');
+    });
+    await pixiv.waitForFunction(() => document.querySelectorAll(".pt-image-control.pt-compact").length === 3);
+    await pixiv.getByRole("button", { name: "取消第 2 张", exact: true }).click();
+    await pixiv.getByRole("button", { name: "跟踪第 2 张", exact: true }).waitFor();
+    assert.deepEqual(await worker.evaluate(async () =>
+      (await PT.readArtist("99100")).illusts.pages["99104"].selected), [0, 2]);
+    assert.equal(await worker.evaluate(() => lookups.some((path) => path.endsWith("/pages"))), false);
+    await pixiv.locator("#lazy").evaluate((img) => { img.dataset.src = "https://i.pximg.net/img-original/99999_p1.png"; });
+    await pixiv.waitForFunction(() => document.querySelectorAll(".pt-image-control").length === 2);
+    await go(99105);
+    await buttons.click();
+    await worker.evaluate(() => self.finishLookup());
+    await checked(true).waitFor();
+    assert.equal(await worker.evaluate(async () =>
+      (await PT.readArtist("99100")).illusts.scope.exclude.includes("99105")), false);
+    await loseAccess();
+    await checked(true).click();
+    const [fromPixiv] = await Promise.all([browser.waitForEvent("page", { timeout: 5000 }),
+      pixiv.locator("#pixiv-tracker-connect").click()]);
+    await fromPixiv.locator("#connectFolder").waitFor({ timeout: 5000 });
+    assert.equal(new URL(fromPixiv.url()).hash, "#access");
+    await restoreAccess();
+    await fromPixiv.locator("#connectFolder").click();
+    await pixiv.locator("#pixiv-tracker-connect").waitFor({ state: "hidden" });
+    await fromPixiv.close();
+
+    await go(99106);
+    await checked(true).waitFor();
+    await pixiv.evaluate(() => {
+      document.body.querySelector("#art").outerHTML = '<main><figure>' +
+        '<img src="https://i.pximg.net/c/800x800/img-master/last.webp?size=720">' +
+        '<img src="https://i.pximg.net/img-master/cover.webp">' +
+        '<img id="unknown" src="data:,">' +
+        '<a href="/artworks/99999"><img src="https://i.pximg.net/img-master/second.webp"></a>' +
+        '</figure></main>';
+    });
+    await pixiv.getByRole("button", { name: "取消第 3 张", exact: true }).click();
+    await pixiv.getByRole("button", { name: "跟踪第 3 张", exact: true }).waitFor();
+    assert.deepEqual(await worker.evaluate(async () =>
+      (await PT.readArtist("99100")).illusts.pages["99106"].selected), [0, 1]);
+    assert.equal(await buttons.count(), 3);
+    await pixiv.getByRole("button", { name: "选择这件作品要跟踪的图片" }).click();
+    await pixiv.locator("#pixiv-tracker-images [data-close]").click();
+    await pixiv.locator("#unknown").evaluate((img) => { img.dataset.pageIndex = "1"; });
+    await pixiv.getByRole("button", { name: "取消第 2 张", exact: true }).waitFor();
+    assert.equal(await worker.evaluate(() => lookups.filter((url) => url === "/ajax/illust/99106/pages").length), 1);
+    await go(99107);
+    await checked(true).waitFor();
+    await pixiv.evaluate(() => {
+      document.querySelector("#art").outerHTML = '<main><figure style="visibility:hidden"><canvas width="400" height="300"></canvas></figure></main>';
+    });
+    await buttons.waitFor({ state: "detached" });
+    await pixiv.locator("figure").evaluate((figure) => { figure.style.visibility = "visible"; });
+    await checked(true).waitFor();
+    assert.equal(await buttons.count(), 1);
+    await pixiv.locator("canvas").evaluate((canvas) => {
+      canvas.outerHTML = '<div id="backdrop" style="width:400px;height:300px"></div>';
+    });
+    await buttons.waitFor({ state: "detached" });
+    await pixiv.locator("#backdrop").evaluate((elem) => {
+      elem.style.backgroundImage = 'url("https://i.pximg.net/img-master/99107-v2_p0_master1200.jpg")';
+    });
+    await checked(true).waitFor();
+    await pixiv.locator("#backdrop").evaluate((elem) => { elem.style.backgroundImage = "none"; });
+    await buttons.waitFor({ state: "detached" });
+    console.log("Non-sequential URL matching, safe picker fallback and late reader visibility passed.");
+
+    // Model a multi-page reader with a 32-character hash before each page
+    // marker. No images or metadata are fetched from Pixiv.
+    await pixiv.evaluate((source) => {
+      history.pushState(null, "", "/artworks/123456789");
+      const figure = document.querySelector("figure");
+      figure.replaceChildren();
+      for (const n of [0, 1, 2]) {
+        const img = document.createElement("img");
+        img.style.cssText = "width:360px;height:160px;margin-bottom:8px";
+        img.dataset.src = source.replace("_p0_", "_p" + n + "_");
+        figure.append(img);
+      }
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    }, "https://i.pximg.net/img-master/img/2026/01/01/00/00/00/123456789-0123456789abcdef0123456789abcdef_p0_master1200.jpg");
+    await pixiv.waitForFunction(() => document.querySelectorAll('.pt-image-control button[aria-pressed="false"]').length === 3);
+    const imageButton = (name) => pixiv.getByRole("button", { name, exact: true });
+    for (let n = 1; n <= 3; n++) {
+      const box = await pixiv.locator("figure img").nth(n - 1).boundingBox();
+      const btn = await imageButton("跟踪第 " + n + " 张").boundingBox();
+      assert.ok(Math.abs(box.x + box.width - btn.x - btn.width - 12) < 2 && Math.abs(btn.y - box.y - 12) < 2);
+    }
+    await imageButton("跟踪第 1 张").click();
+    await imageButton("取消第 1 张").waitFor();
+    await imageButton("跟踪第 3 张").click();
+    await imageButton("取消第 3 张").waitFor();
+    await imageButton("取消第 1 张").click();
+    await imageButton("跟踪第 1 张").waitFor();
+    assert.deepEqual(await worker.evaluate(async () =>
+      (await PT.readArtist("99108")).illusts.pages["123456789"].selected), [2]);
+    console.log("Hashed Pixiv filenames preserve top-right controls and independent page selections.");
+    await pixiv.close();
+    console.log("Single images, start IDs, exclusions, transient errors and small lazy-loaded pages passed.");
   } finally {
     await browser.close();
   }

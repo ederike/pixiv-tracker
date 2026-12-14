@@ -5,6 +5,26 @@ const rec = (overrides = {}) => PT.normalizeRecord({ userId: "123", ...overrides
 const works = (ids) => ({ illusts: ids, novels: [] });
 const plan = (record, ids, limit = 15) => PT.planArtist(record, works(ids), limit).plan.map((w) => w.id);
 
+test("a 32-character hash between the artwork ID and page never becomes the ID", () => {
+  const source = "https://i.pximg.net/img-master/img/2026/01/01/00/00/00/123456789-0123456789abcdef0123456789abcdef_p0_master1200.jpg";
+  for (const page of [0, 1, 12]) {
+    const path = PT.pixivImagePath(source.replace("_p0_", "_p" + page + "_"));
+    assert.deepEqual(PT.imageIdentity(path), { id: "123456789", page });
+  }
+});
+
+test("reader image identities accept versioned paths and ignore IDs in query parameters", () => {
+  const parse = (url) => PT.imageIdentity(PT.pixivImagePath(url));
+  const id = "123456789";
+  for (const file of [id + "_p12_master1200.jpg", id + "-ab01_p12.png", id + "_p12-v2.jpg.webp"]) {
+    assert.deepEqual(parse("https://i.pximg.net/c/600x1200/img-master/img/" + file + "?version=2"), { id, page: 12 });
+  }
+  assert.deepEqual(parse("//i-f.pximg.net/img-original/img/" + id + "_ugoira0.jpg"), { id, page: 0 });
+  assert.equal(parse("https://i.pximg.net/avatar.jpg?file=/" + id + "_p12.jpg"), null);
+  assert.equal(parse("https://i.pximg.net.example.org/" + id + "_p12.jpg"), null);
+  assert.equal(parse("https://i.pximg.net/" + id + "_p12x.jpg"), null);
+});
+
 test("multiple date intervals, exact IDs and exclusions form a bounded subscription", () => {
   const r = rec({ illusts: {
     scope: { mode: "selected", ids: ["1", "77"], exclude: ["3"], ranges: [

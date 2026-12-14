@@ -339,11 +339,57 @@ test("pending choices survive a changed index and cannot switch to a different f
   assert.deepEqual(data.libraryLocation.pending, { 123: ["illusts:79"] });
   PT.libraryHandle = async () => ({ queryPermission: async () => "granted" });
   PT.readIndex = async () => ({ id: "pixiv", revision: "other" });
+  await assert.rejects(send("resumeLibrary"), /索引已变化/);
   await assert.rejects(PT.syncLibrary({ refresh: true }), /索引已变化/);
   await assert.rejects(PT.useDefaultLibrary(), /先连接/);
   await assert.rejects(PT.attachLibrary({}, {}), /未切换/);
   assert.deepEqual(data["artist:123"].illusts.scope.exclude, ["79"]);
   assert.deepEqual(deleted, []);
+});
+
+test("permission checks never prompt in the background or require picking a granted folder again", async () => {
+  const { PT, data, send } = harness();
+  const prompts = [];
+  let permission = "prompt";
+  data.libraryLocation = { id: "library", revision: "first", pending: { 123: [] } };
+  PT.libraryHandle = async () => ({
+    queryPermission: async ({ mode }) => {
+      assert.equal(mode, "readwrite");
+      return permission;
+    },
+    requestPermission: async ({ mode }) => {
+      prompts.push(mode);
+      return permission = "granted";
+    },
+  });
+  PT.readIndex = async () => ({ id: "library", revision: "first", artists: {} });
+  await send("resumeLibrary");
+  assert.deepEqual(data.libraryLocation.pending, { 123: [] });
+  delete data.libraryLocation.pending;
+  permission = "denied";
+  await assert.rejects(PT.openLibrary({ prompt: true }), /拒绝/);
+  assert.deepEqual(prompts, []);
+  permission = "prompt";
+  await PT.openLibrary({ prompt: true });
+  await PT.openLibrary();
+  await PT.openLibrary({ prompt: true });
+  assert.deepEqual(prompts, ["readwrite"]);
+});
+
+test("inline controls load only metadata, then the picker adds previews without a duplicate lookup", async () => {
+  const { send, PT } = harness();
+  const calls = [];
+  PT.pixivAjax = async (path) => {
+    calls.push(path);
+    if (path.endsWith("/pages")) return [{ urls: {} }, { urls: {} }];
+    return { id: "79", userId: "123", pageCount: 2 };
+  };
+  const info = await send("pageInfo", { id: "79", previews: false });
+  assert.equal(info.count, 2);
+  assert.equal(info.thumbs.length, 0);
+  assert.deepEqual(calls, ["/ajax/illust/79"]);
+  assert.equal((await send("pageInfo", { id: "79" })).thumbs.length, 2);
+  assert.deepEqual(calls, ["/ajax/illust/79", "/ajax/illust/79/pages"]);
 });
 
 test("permission loss between removing a page and saving its receipt does not block another edit", async () => {
@@ -357,6 +403,7 @@ test("permission loss between removing a page and saving its receipt does not bl
   PT.commitChanges = async (patch) => {
     if (++calls === 2) {
       data.libraryLocation = { id: "pixiv", revision: "first" };
+      PT.libraryHandle = async () => ({ queryPermission: async () => "prompt" });
       throw Object.assign(new Error("lost"), { name: "NotAllowedError" });
     }
     return commit(patch);

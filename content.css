@@ -118,6 +118,8 @@
 .pt-image-control .pt-toggle:is(:hover, :focus-visible) span:first-of-type { display: none; }
 .pt-image-control .pt-toggle:is(:hover, :focus-visible) span:last-of-type { display: inline; }
 .pt-image-control .pt-toggle:is(:hover, :focus-visible) { color: #ffacb2; }
+.pt-image-control.pt-compact .pt-button { width: 28px; height: 28px; padding: 0; }
+.pt-image-control.pt-compact .pt-button span { display: none !important; }
 
 #pixiv-tracker-images {
   color-scheme: dark;

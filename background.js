@@ -12,7 +12,7 @@ function pageInfo(rec, meta) {
     thumbs: meta.thumbs || [], managed: Object.keys(detail?.files || {}).map(Number) };
 }
 
-async function pageAction({ action, id, uid, count, selected, revision, confirmed }) {
+async function pageAction({ action, id, uid, count, selected, revision, confirmed, previews = true }) {
   const edit = action === "pages";
   if (!PT.isId(id) || (uid && !PT.isId(uid)) || (edit && !uid)) throw new Error("作品或作者编号无效。");
   let rec = uid && await PT.readArtist(uid);
@@ -20,7 +20,7 @@ async function pageAction({ action, id, uid, count, selected, revision, confirme
   let meta;
   if (!edit || !localCount) {
     try {
-      meta = await PT.pageMetadata(id, !edit);
+      meta = await PT.pageMetadata(id, !edit && previews);
     } catch (error) {
       if (!localCount) throw error;
     }
@@ -30,7 +30,7 @@ async function pageAction({ action, id, uid, count, selected, revision, confirme
   rec ||= await PT.readArtist(meta.uid);
   const known = PT.pageState(rec?.illusts, id).count;
   if (known && known !== meta.count) throw new Error("作品页数已变化，请先核对原作。");
-  if (!edit) return pageInfo(rec, meta);
+  if (!edit) return { ...pageInfo(rec, meta), paths: meta.paths, animated: meta.animated };
   if (count !== meta.count || revision !== (rec?.revision || "")) throw new Error("选图记录已变化，请重新打开选图。");
   const pages = PT.pageNumbers(selected, count);
   const keep = new Set(pages);
@@ -181,7 +181,21 @@ async function updateAll() {
 async function handle(message, sender) {
   const { action, uid, kind, id } = message;
   if (action === "connectFolder" && sender.tab) {
-    return chrome.sidePanel.open({ tabId: sender.tab.id });
+    // A normal extension tab can show Chrome's full restore permission prompt.
+    await chrome.tabs.create({ url: chrome.runtime.getURL("sidepanel.html#access") });
+    return;
+  }
+  if (action === "resumeLibrary") {
+    return PT.exclusive(async () => {
+      const { libraryLocation } = await chrome.storage.local.get("libraryLocation");
+      if (!libraryLocation?.pending) return;
+      try {
+        await PT.syncLibrary();
+      } catch (error) {
+        // The pending indicator is enough when permission still needs a click.
+        if (!PT.accessError(error)) throw error;
+      }
+    });
   }
   if (action === "protocol") return PT.PROTOCOL;
   if (action === "pageInfo") return pageAction(message);
