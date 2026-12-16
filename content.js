@@ -587,6 +587,25 @@
       row.classList.toggle("pt-compact", compact);
       row.style.top = Math.min(top + inset, innerHeight - (compact ? 32 : 48)) + "px";
       row.style.right = innerWidth - right + inset + "px";
+
+      // Fixed controls escape the image's clipping and stacking context.
+      // Hide them whenever their footprint is covered by page UI.
+      const rect = row.getBoundingClientRect();
+      const points = [
+        [rect.left + rect.width / 2, rect.top + rect.height / 2],
+        [rect.left + 2, rect.top + 2],
+        [rect.right - 2, rect.top + 2],
+        [rect.left + 2, rect.bottom - 2],
+        [rect.right - 2, rect.bottom - 2],
+      ];
+      const link = img.closest("a[href]");
+      const unobstructed = points.every(([x, y]) => {
+        const hit = document.elementsFromPoint(x, y).find(
+          (el) => !el.closest(".pt-image-control")
+        );
+        return hit && (hit === img || img.contains(hit) || hit === link);
+      });
+      row.style.visibility = unobstructed ? "visible" : "hidden";
     }
   }
 
